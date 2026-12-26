@@ -1,0 +1,460 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ==========================================================================
+   Apple Liquid Glass UI System — 4-Layer Optical CSS Tokens (SKILL.md §2)
+   ========================================================================== */
+:root {
+  --mica-base: #0c0e13;
+  --mica-surface: rgba(255, 255, 255, 0.045);
+  --mica-surface-hover: rgba(255, 255, 255, 0.075);
+  --mica-border: rgba(255, 255, 255, 0.085);
+  --accent-primary: #38bdf8;
+  --accent-emerald: #1db954;
+
+  /* Light-environment Liquid Glass optical tokens (balanced legibility) */
+  --lg-bg: rgba(255, 255, 255, 0.34);
+  --lg-bg-active: rgba(255, 255, 255, 0.44);
+  --lg-rim-top: rgba(255, 255, 255, 0.58);
+  --lg-rim-bottom: rgba(255, 255, 255, 0.20);
+  --lg-inner-glow: rgba(255, 255, 255, 0.13);
+  --lg-shadow:
+    0 12px 32px -4px rgba(0, 0, 0, 0.22),
+    0 4px 12px -2px rgba(0, 0, 0, 0.12);
+  --lg-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --lg-morph: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --lg-bg: rgba(18, 20, 28, 0.52);
+    --lg-bg-active: rgba(34, 38, 50, 0.62);
+    --lg-rim-top: rgba(255, 255, 255, 0.44);
+    --lg-rim-bottom: rgba(255, 255, 255, 0.13);
+    --lg-inner-glow: rgba(255, 255, 255, 0.08);
+    --lg-shadow:
+      0 16px 40px -4px rgba(0, 0, 0, 0.54),
+      0 4px 14px -2px rgba(0, 0, 0, 0.34);
+  }
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+  font-family: "SF Pro Display", "SF Pro Text", "Segoe UI Variable", "Segoe UI", "Microsoft JhengHei UI", system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+img {
+  -webkit-user-drag: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* Windows 11 Dark Mica-inspired background for Settings window (#settings) */
+html.settings-window,
+html.settings-window body,
+html.settings-window #root {
+  color-scheme: dark;
+  color: #f4f4f6;
+  background-color: var(--mica-base);
+  background-image:
+    radial-gradient(ellipse 80% 60% at 12% 0%, rgba(56, 189, 248, 0.11), transparent 60%),
+    radial-gradient(ellipse 65% 55% at 88% 100%, rgba(99, 102, 241, 0.1), transparent 62%),
+    radial-gradient(ellipse 50% 40% at 50% 45%, rgba(255, 255, 255, 0.02), transparent 70%);
+  background-attachment: fixed;
+  overflow: hidden;
+}
+
+.mica-card {
+  contain: layout style;
+  background: var(--mica-surface);
+  border: 1px solid var(--mica-border);
+  backdrop-filter: blur(20px) saturate(140%);
+  -webkit-backdrop-filter: blur(20px) saturate(140%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    0 8px 24px -12px rgba(0, 0, 0, 0.5);
+}
+
+.mica-sidebar {
+  background: rgba(16, 19, 26, 0.72);
+  border-right: 1px solid rgba(255, 255, 255, 0.07);
+  backdrop-filter: blur(24px) saturate(150%);
+  -webkit-backdrop-filter: blur(24px) saturate(150%);
+}
+
+/* ==========================================================================
+   Canonical .liquid-glass 4-Layer Optical Container (SKILL.md §2)
+   ========================================================================== */
+.liquid-glass {
+  position: relative;
+  isolation: isolate;
+  background: var(--lg-bg);
+  backdrop-filter: blur(14px) saturate(180%) brightness(1.05);
+  -webkit-backdrop-filter: blur(14px) saturate(180%) brightness(1.05);
+  box-shadow:
+    /* 1. Top Specular Rim */
+    inset 0 1px 0.5px 0 var(--lg-rim-top),
+    /* 2. Bottom Fresnel Rim */
+    inset 0 -1px 0.5px 0 var(--lg-rim-bottom),
+    /* 3. Full-perimeter micro refractive hairline + inner ambient glow */
+    inset 0 0 0 0.5px rgba(255, 255, 255, 0.18),
+    inset 0 0 18px 0 var(--lg-inner-glow),
+    /* 4. External floating depth shadow */
+    var(--lg-shadow);
+  transition:
+    transform 0.42s var(--lg-spring),
+    background-color 0.25s ease,
+    box-shadow 0.35s var(--lg-morph);
+}
+
+/* Oblique top-left mirror specular sheen (Specular Sheen) */
+.liquid-glass::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: -1;
+  background: radial-gradient(
+    120% 90% at 15% 0%,
+    rgba(255, 255, 255, 0.24) 0%,
+    rgba(255, 255, 255, 0.04) 45%,
+    transparent 75%
+  );
+}
+
+/* Liquid tactile feedback: micro swell + internal brighten on hover/press */
+.liquid-glass-interactive {
+  transition:
+    transform 0.38s var(--lg-spring),
+    background-color 0.22s ease,
+    box-shadow 0.32s var(--lg-morph);
+}
+
+.liquid-glass-interactive:hover {
+  background: var(--lg-bg-active);
+  transform: translateY(-1px) scale(1.018);
+}
+
+.liquid-glass-interactive:active {
+  transform: scale(0.965);
+  backdrop-filter: blur(12px) saturate(200%) brightness(1.12);
+  -webkit-backdrop-filter: blur(12px) saturate(200%) brightness(1.12);
+}
+
+/* ==========================================================================
+   Adaptive Apple Liquid Glass Ink Contrast Tokens (#FFFFFF vs #0B101D)
+   ========================================================================== */
+.liquid-glass-surface,
+.liquid-glass-surface[data-ink="light"],
+.liquid-popover-glass,
+.liquid-popover-glass[data-ink="light"] {
+  contain: style;
+  --lg-ink-primary: #ffffff;
+  --lg-ink-secondary: rgba(255, 255, 255, 0.88);
+  --lg-ink-muted: rgba(255, 255, 255, 0.72);
+  --lg-chip-bg: rgba(255, 255, 255, 0.14);
+  --lg-chip-bg-hover: rgba(255, 255, 255, 0.22);
+  --lg-chip-active-bg: rgba(255, 255, 255, 0.28);
+  --lg-chip-border: rgba(255, 255, 255, 0.24);
+  --lg-groove-bg: rgba(0, 0, 0, 0.26);
+  --lg-groove-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.32), 0 0.5px 0 rgba(255, 255, 255, 0.12);
+  --lg-pill-bg: rgba(255, 255, 255, 0.24);
+  --lg-pill-rim-top: rgba(255, 255, 255, 0.62);
+  --lg-pill-rim-bottom: rgba(255, 255, 255, 0.16);
+  --lg-pill-shadow: 0 2px 8px -1px rgba(0, 0, 0, 0.32);
+  --lg-divider: rgba(255, 255, 255, 0.14);
+  --lg-track-bg: rgba(255, 255, 255, 0.24);
+  --lg-text-shadow: 0 1px 6px rgba(0, 0, 0, 0.58), 0 0 2px rgba(0, 0, 0, 0.35);
+  --lg-art-ring: rgba(255, 255, 255, 0.30);
+  --lg-option-bg: #0f131e;
+  --lg-option-fg: #ffffff;
+}
+
+.liquid-glass-surface[data-ink="dark"],
+.liquid-popover-glass[data-ink="dark"] {
+  --lg-ink-primary: #0b101d;
+  --lg-ink-secondary: rgba(15, 23, 42, 0.86);
+  --lg-ink-muted: rgba(15, 23, 42, 0.68);
+  --lg-chip-bg: rgba(15, 23, 42, 0.085);
+  --lg-chip-bg-hover: rgba(15, 23, 42, 0.14);
+  --lg-chip-active-bg: rgba(15, 23, 42, 0.18);
+  --lg-chip-border: rgba(15, 23, 42, 0.16);
+  --lg-groove-bg: rgba(15, 23, 42, 0.095);
+  --lg-groove-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.14), 0 0.5px 0 rgba(255, 255, 255, 0.65);
+  --lg-pill-bg: rgba(255, 255, 255, 0.84);
+  --lg-pill-rim-top: rgba(255, 255, 255, 0.96);
+  --lg-pill-rim-bottom: rgba(15, 23, 42, 0.08);
+  --lg-pill-shadow: 0 2px 7px -1px rgba(15, 23, 42, 0.16);
+  --lg-divider: rgba(15, 23, 42, 0.12);
+  --lg-track-bg: rgba(15, 23, 42, 0.18);
+  --lg-text-shadow: 0 0.5px 3px rgba(255, 255, 255, 0.82);
+  --lg-art-ring: rgba(15, 23, 42, 0.14);
+  --lg-option-bg: #f8fafc;
+  --lg-option-fg: #0b101d;
+}
+
+.lg-text-primary {
+  color: var(--lg-ink-primary);
+  text-shadow: var(--lg-text-shadow);
+  transition: color 220ms ease, text-shadow 220ms ease;
+}
+
+.lg-text-secondary {
+  color: var(--lg-ink-secondary);
+  text-shadow: var(--lg-text-shadow);
+  transition: color 220ms ease, text-shadow 220ms ease;
+}
+
+.lg-text-muted {
+  color: var(--lg-ink-muted);
+  text-shadow: var(--lg-text-shadow);
+  transition: color 220ms ease, text-shadow 220ms ease;
+}
+
+/* Liquid Glass Interactive Button (SKILL.md §7.1 — Pill & Circular Water-Droplet Buttons) */
+.liquid-glass-btn {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  backdrop-filter: blur(12px) saturate(185%) brightness(1.06);
+  -webkit-backdrop-filter: blur(12px) saturate(185%) brightness(1.06);
+  transition:
+    transform 0.36s var(--lg-spring),
+    background-color 0.2s ease,
+    box-shadow 0.28s var(--lg-morph),
+    filter 0.2s ease;
+}
+
+.liquid-glass-btn::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: -1;
+  background: radial-gradient(
+    130% 95% at 18% 0%,
+    rgba(255, 255, 255, 0.34) 0%,
+    rgba(255, 255, 255, 0.06) 48%,
+    transparent 78%
+  );
+}
+
+.liquid-glass-btn:hover:not(:disabled) {
+  transform: translateY(-0.5px) scale(1.055);
+  filter: brightness(1.09);
+}
+
+.liquid-glass-btn:active:not(:disabled) {
+  transform: scale(0.935);
+  filter: brightness(1.14) saturate(1.15);
+}
+
+.liquid-glass-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.lg-webgl-live .liquid-glass-btn {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+
+/* Compact concentric pill action trigger */
+.lg-chip {
+  background-color: var(--lg-chip-bg);
+  box-shadow: inset 0 0.75px 0.5px var(--lg-pill-rim-top), inset 0 0 0 0.5px var(--lg-chip-border);
+  color: var(--lg-ink-primary);
+  transition:
+    transform 0.36s var(--lg-spring),
+    color 220ms ease,
+    background-color 200ms ease,
+    box-shadow 220ms ease;
+}
+
+.lg-chip:hover {
+  background-color: var(--lg-chip-bg-hover);
+  transform: translateY(-0.5px) scale(1.035);
+}
+
+.lg-chip:active {
+  transform: scale(0.95);
+}
+
+.lg-chip-active {
+  background-color: var(--lg-chip-active-bg);
+  box-shadow: inset 0 0.75px 0.5px var(--lg-pill-rim-top), inset 0 0 0 0.5px var(--lg-chip-border);
+  color: var(--lg-ink-primary);
+  transition: color 220ms ease, background-color 220ms ease;
+}
+
+/* Recessed non-glass optical groove for segmented controls (prevents Glass-on-Glass) */
+.lg-groove {
+  background-color: var(--lg-groove-bg);
+  box-shadow: var(--lg-groove-shadow);
+  transition: background-color 220ms ease, box-shadow 220ms ease;
+}
+
+/* Sliding Liquid Glass Indicator Bead inside .lg-groove (SKILL.md §5.2) */
+.lg-sliding-pill {
+  background: var(--lg-pill-bg);
+  box-shadow:
+    inset 0 1px 0.5px 0 var(--lg-pill-rim-top),
+    inset 0 -0.75px 0.5px 0 var(--lg-pill-rim-bottom),
+    inset 0 0 10px 0 rgba(255, 255, 255, 0.08),
+    var(--lg-pill-shadow);
+}
+
+/* Whisper-soft frameless row hover surface */
+.lg-hover-surface {
+  transition:
+    transform 0.32s var(--lg-spring),
+    color 220ms ease,
+    background-color 180ms ease;
+}
+
+.lg-hover-surface:hover {
+  background-color: var(--lg-chip-bg-hover);
+}
+
+.lg-divider {
+  border-color: var(--lg-divider);
+  transition: border-color 220ms ease;
+}
+
+/* SKILL.md §5.4: Scroll Edge Protection Mask */
+.lg-scroll-edge-mask {
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0px,
+    black 8px,
+    black calc(100% - 8px),
+    transparent 100%
+  );
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0px,
+    black 8px,
+    black calc(100% - 8px),
+    transparent 100%
+  );
+}
+
+/* Standalone Floating Popover Glass Fallback (when outside live WebGL) */
+.liquid-popover-glass {
+  background: rgba(16, 19, 28, 0.62);
+  backdrop-filter: blur(14px) saturate(185%) brightness(1.06);
+  -webkit-backdrop-filter: blur(14px) saturate(185%) brightness(1.06);
+  box-shadow:
+    inset 0 1px 0.5px 0 rgba(255, 255, 255, 0.52),
+    inset 0 -1px 0.5px 0 rgba(255, 255, 255, 0.16),
+    inset 0 0 0 0.5px rgba(255, 255, 255, 0.22),
+    inset 0 0 18px 0 rgba(255, 255, 255, 0.10),
+    0 16px 36px -6px rgba(0, 0, 0, 0.52),
+    0 4px 12px -2px rgba(0, 0, 0, 0.30);
+  transition: background 220ms ease, box-shadow 220ms ease;
+}
+
+.liquid-popover-glass[data-ink="dark"] {
+  background: rgba(248, 250, 255, 0.68);
+  box-shadow:
+    inset 0 1px 0.5px 0 rgba(255, 255, 255, 0.85),
+    inset 0 -1px 0.5px 0 rgba(15, 23, 42, 0.10),
+    inset 0 0 0 0.5px rgba(15, 23, 42, 0.14),
+    inset 0 0 18px 0 rgba(255, 255, 255, 0.24),
+    0 14px 32px -6px rgba(15, 23, 42, 0.22),
+    0 4px 12px -2px rgba(15, 23, 42, 0.12);
+}
+
+
+/* Scrollbar Polish (omit standard scrollbar-width: thin so Chromium/WebView2 honors ::-webkit-scrollbar without native arrows) */
+.custom-scrollbar::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+
+.custom-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.custom-scrollbar::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.22);
+  border-radius: 9999px;
+}
+
+.custom-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.36);
+}
+
+/* Completely hidden scrollbar for tight floating glass lists (still wheel/touch scrollable) */
+.capsule-no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.capsule-no-scrollbar::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+/* Accessibility: Reduced Transparency Fallback (SKILL.md §2) */
+@media (prefers-reduced-transparency: reduce) {
+  .liquid-glass,
+  .liquid-glass-btn {
+    background: Canvas !important;
+    color: CanvasText !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    border: 1px solid ButtonBorder !important;
+  }
+
+  .mica-card,
+  .mica-sidebar,
+  .liquid-glass-surface,
+  .liquid-popover-glass {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+
+  .mica-card {
+    background: #171a22 !important;
+    border-color: rgba(255, 255, 255, 0.16) !important;
+  }
+
+  .mica-sidebar {
+    background: #12151c !important;
+  }
+
+  .liquid-glass-surface,
+  .liquid-popover-glass {
+    background: rgba(14, 18, 28, 0.96) !important;
+  }
+}
+
+/* Accessibility: High Contrast Fallback */
+@media (prefers-contrast: more) {
+  .liquid-glass,
+  .liquid-glass-btn,
+  .mica-card,
+  .mica-sidebar,
+  .liquid-glass-surface,
+  .liquid-popover-glass {
+    border-width: 1.5px !important;
+    border-color: rgba(255, 255, 255, 0.55) !important;
+  }
+}
