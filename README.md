@@ -1,4 +1,4 @@
-# Capsule_P
+# Capsule-P
 
 繁體中文 | [English](./README.en.md)
 
