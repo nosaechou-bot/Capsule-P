@@ -1,13 +1,14 @@
 import React from "react";
 import { motion } from "framer-motion";
 import { Music2, Settings } from "lucide-react";
-import type { AppLanguage, MediaSourceInfo, ThemeMode } from "../../types/ipc";
+import type { AppLanguage, InkMode, MediaSourceInfo, ThemeMode } from "../../types/ipc";
 import { useI18n } from "../../i18n";
 import type { DynamicPalette } from "../../utils/colorExtract";
 import { LIQUID_POPOVER_SPRING, LiquidGlassSurface } from "../LiquidGlassSurface";
 
 export interface SourceMenuPopoverProps {
   theme: ThemeMode;
+  inkMode?: InkMode;
   language?: AppLanguage;
   palette: DynamicPalette;
   accentColor: string;
@@ -25,6 +26,7 @@ export interface SourceMenuPopoverProps {
  */
 export const SourceMenuPopover: React.FC<SourceMenuPopoverProps> = React.memo(({
   theme,
+  inkMode = "light",
   language,
   palette,
   accentColor,
@@ -38,6 +40,8 @@ export const SourceMenuPopover: React.FC<SourceMenuPopoverProps> = React.memo(({
   const t = useI18n(language);
   return (
     <motion.div
+      data-capsule-hit-region="true"
+      data-capsule-hit-kind="source-menu"
       onMouseEnter={onKeepExpanded}
       onPointerMove={onKeepExpanded}
       initial={{
@@ -63,6 +67,8 @@ export const SourceMenuPopover: React.FC<SourceMenuPopoverProps> = React.memo(({
     >
       <LiquidGlassSurface
         theme={theme}
+        inkModeOverride={inkMode}
+        surfaceVariant="popover"
         dynamicPalette={palette}
         borderRadius={20}
         disableRefraction

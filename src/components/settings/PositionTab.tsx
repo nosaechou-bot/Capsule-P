@@ -192,30 +192,42 @@ export function PositionTab({
       </SettingsCard>
 
       <SettingsCard>
-        <SettingRow
-          title={t.position.clickThroughTitle}
-          description={t.position.clickThroughDesc}
-        >
-          <div className="flex rounded-lg border border-white/10 bg-black/30 p-0.5">
-            {clickThroughKeys.map((k) => {
-              const selected = settings.clickThroughKey === k.id;
-              return (
-                <button
-                  key={k.id}
-                  type="button"
-                  onClick={() => onUpdateSettings({ clickThroughKey: k.id })}
-                  className={`rounded-md px-2.5 py-1 text-xs font-medium transition-all ${
-                    selected
-                      ? "bg-sky-500/85 text-white shadow-sm"
-                      : "text-zinc-400 hover:text-zinc-200"
-                  }`}
-                >
-                  {k.label}
-                </button>
-              );
-            })}
-          </div>
-        </SettingRow>
+        <div className="divide-y divide-white/[0.06]">
+          <SettingRow
+            title={t.position.clickThroughTitle}
+            description={t.position.clickThroughDesc}
+          >
+            <div className="flex rounded-lg border border-white/10 bg-black/30 p-0.5">
+              {clickThroughKeys.map((k) => {
+                const selected = settings.clickThroughKey === k.id;
+                return (
+                  <button
+                    key={k.id}
+                    type="button"
+                    onClick={() => onUpdateSettings({ clickThroughKey: k.id })}
+                    className={`rounded-md px-2.5 py-1 text-xs font-medium transition-all ${
+                      selected
+                        ? "bg-sky-500/85 text-white shadow-sm"
+                        : "text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    {k.label}
+                  </button>
+                );
+              })}
+            </div>
+          </SettingRow>
+          <SettingRow
+            title={t.position.gameAutoClickThroughTitle}
+            description={t.position.gameAutoClickThroughDesc}
+          >
+            <ToggleSwitch
+              checked={settings.gameAutoClickThrough}
+              onChange={(v) => onUpdateSettings({ gameAutoClickThrough: v })}
+              ariaLabel={t.position.gameAutoClickThroughTitle}
+            />
+          </SettingRow>
+        </div>
 
         <div className="mt-3 rounded-xl border border-white/[0.08] bg-black/25 p-3">
           <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-zinc-200">

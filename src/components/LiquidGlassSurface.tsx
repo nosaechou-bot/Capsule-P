@@ -3,6 +3,7 @@ import { motion, type MotionStyle } from "framer-motion";
 import type { InkMode, ThemeMode } from "../types/ipc";
 import type { SpectrumStore } from "../hooks/useCapsuleBackend";
 import type { DynamicPalette } from "../utils/colorExtract";
+import { resolvePopoverGlassVisuals } from "../utils/capsuleLogic";
 import { computeCapillaryWaistHalfWidth } from "../utils/liquidGlassOptics";
 import { LiquidGlass } from "./LiquidGlass";
 import {
@@ -80,6 +81,10 @@ interface LiquidGlassSurfaceProps {
   /** @deprecated FLIP layout disabled on shell to prevent Tauri window resize teleports */
   layout?: boolean | "position" | "size" | "preserve-aspect";
   disableRefraction?: boolean;
+  /** Optional ink mode override for non-WebGL surfaces (popovers/toasts) to inherit parent capsule contrast */
+  inkModeOverride?: InkMode;
+  /** Optical surface role: `"popover"` uses glare-free frosted fill that resists bright backdrop washout */
+  surfaceVariant?: "capsule" | "popover";
   onInkModeChange?: (ink: InkMode) => void;
   onLiveWebGLChange?: (live: boolean) => void;
   onMouseEnter?: React.MouseEventHandler<HTMLDivElement>;
@@ -224,6 +229,8 @@ export const LiquidGlassSurface: React.FC<LiquidGlassSurfaceProps> = React.memo(
   paused = false,
   motionNonce = 0,
   disableRefraction = false,
+  inkModeOverride,
+  surfaceVariant = "capsule",
   onInkModeChange,
   onLiveWebGLChange,
   onMouseEnter,
@@ -267,7 +274,27 @@ export const LiquidGlassSurface: React.FC<LiquidGlassSurfaceProps> = React.memo(
 
   const isLiveWebGLActive =
     shouldMountWebGL && webglStatus === "ready" && opticalState.hasLiveBackdrop;
-  const effectiveInkMode: InkMode = isLiveWebGLActive ? opticalState.inkMode : "light";
+  const isPopoverSurface = surfaceVariant === "popover" && !isLiveWebGLActive;
+  const popoverVisuals = useMemo(
+    () =>
+      isPopoverSurface
+        ? resolvePopoverGlassVisuals({
+            theme,
+            inkMode: inkModeOverride ?? "light",
+            reducedTransparency,
+            highContrast,
+            dynamicRim: dynamicPalette?.rim,
+          })
+        : null,
+    [isPopoverSurface, theme, inkModeOverride, reducedTransparency, highContrast, dynamicPalette?.rim],
+  );
+  const effectiveInkMode: InkMode = isLiveWebGLActive
+    ? opticalState.inkMode
+    : popoverVisuals
+      ? popoverVisuals.effectiveInkMode
+      : isLiquidTheme && inkModeOverride
+        ? inkModeOverride
+        : "light";
 
   useEffect(() => {
     onInkModeChange?.(effectiveInkMode);
@@ -311,11 +338,11 @@ export const LiquidGlassSurface: React.FC<LiquidGlassSurfaceProps> = React.memo(
 
     const spot = spotlightRef.current;
     if (spot) {
-      spot.style.opacity = "1";
+      spot.style.opacity = String(popoverVisuals ? popoverVisuals.spotlightActiveOpacity : 1);
       spot.style.setProperty("--mx", `${(x * 100).toFixed(2)}%`);
       spot.style.setProperty("--my", `${(y * 100).toFixed(2)}%`);
     }
-  }, []);
+  }, [popoverVisuals]);
 
   const handleLeave = useCallback<React.MouseEventHandler<HTMLDivElement>>(
     (e) => {
@@ -323,11 +350,11 @@ export const LiquidGlassSurface: React.FC<LiquidGlassSurfaceProps> = React.memo(
       wakeWebGLDrawRef.current?.(0);
       const spot = spotlightRef.current;
       if (spot) {
-        spot.style.opacity = "0.45";
+        spot.style.opacity = String(popoverVisuals ? popoverVisuals.spotlightIdleOpacity : 0.45);
       }
       onMouseLeave?.(e);
     },
-    [onMouseLeave],
+    [onMouseLeave, popoverVisuals],
   );
 
   const tintColor =
@@ -336,6 +363,9 @@ export const LiquidGlassSurface: React.FC<LiquidGlassSurfaceProps> = React.memo(
 
   // Unclipped outer 4-layer elevation shadow (strictly outside border-box)
   const outerElevationShadow = useMemo(() => {
+    if (popoverVisuals) {
+      return popoverVisuals.outerElevationShadow;
+    }
     if (isLiveWebGLActive) {
       return effectiveInkMode === "dark"
         ? "0 14px 32px -6px rgba(15, 23, 42, 0.22), 0 4px 12px -2px rgba(15, 23, 42, 0.13)"
@@ -345,10 +375,23 @@ export const LiquidGlassSurface: React.FC<LiquidGlassSurfaceProps> = React.memo(
       return "0 14px 30px -6px rgba(0, 0, 0, 0.62), 0 0 18px -6px rgba(29, 185, 84, 0.28)";
     }
     return "0 16px 36px -6px rgba(0, 0, 0, 0.48), 0 4px 14px -2px rgba(0, 0, 0, 0.30)";
-  }, [isLiveWebGLActive, effectiveInkMode, theme]);
+  }, [popoverVisuals, isLiveWebGLActive, effectiveInkMode, theme]);
 
   // Shell optical styling (SKILL.md §2 4-layer optical tokens when fallback / non-WebGL)
   const shellStyles = useMemo<React.CSSProperties>(() => {
+    if (popoverVisuals) {
+      return {
+        background: popoverVisuals.background,
+        ...(popoverVisuals.backdropFilter
+          ? {
+              backdropFilter: popoverVisuals.backdropFilter,
+              WebkitBackdropFilter: popoverVisuals.backdropFilter,
+            }
+          : {}),
+        boxShadow: popoverVisuals.boxShadow,
+      };
+    }
+
     if (isLiveWebGLActive) {
       return {
         background: "transparent",
@@ -412,6 +455,7 @@ export const LiquidGlassSurface: React.FC<LiquidGlassSurfaceProps> = React.memo(
       ].join(", "),
     };
   }, [
+    popoverVisuals,
     isLiveWebGLActive,
     effectiveInkMode,
     theme,
@@ -541,8 +585,9 @@ export const LiquidGlassSurface: React.FC<LiquidGlassSurfaceProps> = React.memo(
                 aria-hidden="true"
                 className="pointer-events-none absolute inset-0"
                 style={{
-                  background:
-                    "radial-gradient(120% 90% at 15% 0%, rgba(255, 255, 255, 0.24) 0%, rgba(255, 255, 255, 0.04) 45%, transparent 75%)",
+                  background: popoverVisuals
+                    ? popoverVisuals.sheenBackground
+                    : "radial-gradient(120% 90% at 15% 0%, rgba(255, 255, 255, 0.24) 0%, rgba(255, 255, 255, 0.04) 45%, transparent 75%)",
                 }}
               />
             )}
@@ -553,11 +598,12 @@ export const LiquidGlassSurface: React.FC<LiquidGlassSurfaceProps> = React.memo(
               className="pointer-events-none absolute inset-0 transition-opacity duration-300"
               style={
                 {
-                  opacity: 0.45,
+                  opacity: popoverVisuals ? popoverVisuals.spotlightIdleOpacity : 0.45,
                   "--mx": "28%",
                   "--my": "22%",
-                  background:
-                    theme === "spotify"
+                  background: popoverVisuals
+                    ? popoverVisuals.spotlightBackground
+                    : theme === "spotify"
                       ? "radial-gradient(circle 135px at var(--mx) var(--my), rgba(29, 185, 84, 0.22), transparent 68%)"
                       : "radial-gradient(circle 145px at var(--mx) var(--my), rgba(255, 255, 255, 0.18), rgba(186, 230, 253, 0.05) 42%, transparent 72%)",
                 } as React.CSSProperties

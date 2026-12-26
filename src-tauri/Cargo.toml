@@ -1,6 +1,6 @@
 [package]
 name = "capsule-p"
-version = "1.0.0"
+version = "1.0.1"
 description = "Capsule_P - Desktop Media Capsule"
 authors = ["Capsule_P"]
 edition = "2021"
@@ -39,6 +39,8 @@ features = [
     "Win32_Devices_FunctionDiscovery",
     "Win32_System_Com_StructuredStorage",
     "Win32_UI_Shell_PropertiesSystem",
+    "Win32_Networking_WinHttp",
+    "Win32_Security_Cryptography",
 ]
 
 [profile.release]

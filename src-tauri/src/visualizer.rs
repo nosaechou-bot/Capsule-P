@@ -395,7 +395,7 @@ impl SpectrumAnalyzer {
             }
             let rms = (energy_raw * INV_HALF_FFT_SQ * inv_count).sqrt();
             let db = 20.0 * (rms + 1e-6).log10();
-            let raw = (((db + 58.0) / 52.0) * tilt).clamp(0.0, 1.0);
+            let raw = (((db + 62.0) / 54.0) * tilt).clamp(0.0, 1.0);
 
             let prev = self.prev_bars[band];
             let alpha = if raw > prev { 0.55 } else { 0.22 };
@@ -548,7 +548,7 @@ fn run_capture_session(
                 emitted_idle_zero = false;
             } else {
                 empty_ticks = empty_ticks.saturating_add(1);
-                if empty_ticks >= 2 {
+                if empty_ticks >= 4 {
                     ring.push_zeros(FFT_SIZE / 2);
                 }
             }

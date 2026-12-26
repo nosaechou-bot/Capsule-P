@@ -65,6 +65,21 @@ export interface SleepTimerStatus {
   fadingOut: boolean;
 }
 
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  available: boolean;
+  releaseName: string;
+  releaseNotes: string;
+  htmlUrl: string;
+  publishedAt: string;
+  assetName: string | null;
+  downloadUrl: string | null;
+  assetSize: number | null;
+  sha256: string | null;
+  isInstaller: boolean;
+}
+
 export type ThemeMode = "liquid-glass" | "spotify" | "dynamic";
 
 export type InkMode = "light" | "dark";
@@ -93,16 +108,20 @@ export type AppLanguage = "zh-TW" | "zh-CN" | "en" | "ja";
 
 export type MicroHudWidget = "clock" | "pomodoro" | "mixer";
 
+export type BackdropRefreshRate = "30hz" | "60hz" | "auto";
+
 export interface AppSettings {
   language: AppLanguage;
   theme: ThemeMode;
   displayMode: DisplayMode;
+  backdropRefreshRate: BackdropRefreshRate;
   dockPosition: DockPosition;
   visibilityMode: VisibilityMode;
   popOnTrackChange: boolean;
   expandOnHover: boolean;
   pauseSleepSeconds: number;
   clickThroughKey: ClickThroughKey;
+  gameAutoClickThrough: boolean;
   autoDuckOnCall: boolean;
   autoDuckAction: AutoDuckAction;
   autoDuckLevel: number;
@@ -113,6 +132,7 @@ export interface AppSettings {
   eqPerAppPresets: Record<string, string>;
   funZeroUiWaterdrop: boolean;
   autoStart: boolean;
+  autoCheckUpdates: boolean;
   schemaVersion?: number;
 }
 
@@ -120,12 +140,14 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   language: "zh-TW",
   theme: "liquid-glass",
   displayMode: "compact",
+  backdropRefreshRate: "60hz",
   dockPosition: "top-center",
   visibilityMode: "edge-autohide",
   popOnTrackChange: true,
   expandOnHover: true,
   pauseSleepSeconds: 15,
   clickThroughKey: "Alt",
+  gameAutoClickThrough: true,
   autoDuckOnCall: false,
   autoDuckAction: "duck",
   autoDuckLevel: 0.25,
@@ -136,6 +158,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   eqPerAppPresets: {},
   funZeroUiWaterdrop: false,
   autoStart: false,
+  autoCheckUpdates: true,
   schemaVersion: 2,
 };
 
@@ -196,4 +219,5 @@ export const IPC_EVENTS = {
   WINDOW_CLICK_THROUGH_CHANGED: "window:click-through-changed",
   SLEEP_TIMER_STATUS: "sleep-timer-status",
   CAPSULE_VISIBILITY_CHANGED: "capsule-visibility-changed",
+  UPDATE_STATUS: "updater:status",
 } as const;

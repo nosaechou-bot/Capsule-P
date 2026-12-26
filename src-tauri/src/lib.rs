@@ -6,6 +6,7 @@ pub mod fs_util;
 pub mod models;
 pub mod settings_store;
 pub mod smtc;
+pub mod updater;
 pub mod visualizer;
 pub mod window_mgr;
 
@@ -163,14 +164,19 @@ pub fn run() {
             eq_apo::apply_eq_for_app,
             // Backdrop Capture
             backdrop_capture::capture_backdrop_frame,
+            backdrop_capture::get_display_max_refresh_rate,
             // Window Manager
             window_mgr::get_capsule_visibility,
             window_mgr::open_settings_window,
             window_mgr::close_settings_window,
             window_mgr::set_capsule_click_through,
+            window_mgr::update_capsule_hit_rects,
             window_mgr::snap_capsule_to_dock,
             window_mgr::resize_capsule,
             window_mgr::toggle_capsule_visibility,
+            // GitHub Releases Updater (zero extra server)
+            updater::download_and_install_update,
+            updater::open_release_page,
             window_mgr::trigger_track_change_pop,
             // Settings Store & Safe External Links
             settings_store::get_settings,

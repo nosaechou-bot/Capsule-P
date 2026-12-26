@@ -60,6 +60,9 @@ export interface I18nStrings {
     pauseSleepDesc: string;
     pauseSleepDisabled: string;
     pauseSleepAria: string;
+    backdropRefreshTitle: string;
+    backdropRefreshDesc: string;
+    backdropRefreshAuto: (hz: number | null) => string;
   };
   position: {
     title: string;
@@ -84,6 +87,8 @@ export interface I18nStrings {
     clickThroughDesc: string;
     clickThroughNone: string;
     clickThroughUnset: string;
+    gameAutoClickThroughTitle: string;
+    gameAutoClickThroughDesc: string;
     shortcutsTitle: string;
     shortcuts: {
       clickThrough: string;
@@ -197,6 +202,16 @@ export interface I18nStrings {
       disabled: string;
       failed: (err: string) => string;
     };
+    autoUpdateTitle: string;
+    autoUpdateDesc: string;
+    checkUpdate: string;
+    checkingUpdate: string;
+    upToDate: string;
+    updateAvailable: (version: string) => string;
+    downloadAndInstall: string;
+    downloadingUpdate: string;
+    openReleasePage: string;
+    updateCheckFailed: string;
     aboutSection: string;
     version: string;
     audioEngine: string;

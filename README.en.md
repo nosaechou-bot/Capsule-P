@@ -36,10 +36,10 @@ A lightweight Windows audio and media utility docked at the edge of your screen 
 
 ## Download
 
-Download `v1.0.0` from [GitHub Releases](https://github.com/nosaechou-bot/Capsule-P/releases/tag/v1.0.0):
+Download `v1.0.1` from [GitHub Releases](https://github.com/nosaechou-bot/Capsule-P/releases/tag/v1.0.1):
 
-- [`Capsule_P_1.0.0_x64-setup.exe`](https://github.com/nosaechou-bot/Capsule-P/releases/download/v1.0.0/Capsule_P_1.0.0_x64-setup.exe) — Windows x64 Installer (~2.8 MB)
-- [`capsule-p.exe`](https://github.com/nosaechou-bot/Capsule-P/releases/download/v1.0.0/capsule-p.exe) — Portable Windows x64 executable
+- [`Capsule_P_1.0.1_x64-setup.exe`](https://github.com/nosaechou-bot/Capsule-P/releases/download/v1.0.1/Capsule_P_1.0.1_x64-setup.exe) — Windows x64 Installer (~2.8 MB)
+- [`capsule-p.exe`](https://github.com/nosaechou-bot/Capsule-P/releases/download/v1.0.1/capsule-p.exe) — Portable Windows x64 executable
 
 **Requirements**: Windows 10 (Build 19041+) or Windows 11 x64 (with WebView2 Runtime).
 

@@ -1,8 +1,9 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import type { InkMode, SpectrumFrame, ThemeMode } from "../../types/ipc";
 import type { SpectrumStore } from "../../hooks/useCapsuleBackend";
 import type { DynamicPalette } from "../../utils/colorExtract";
+import { computeEqBarScales } from "../../utils/capsuleLogic";
 
 /**
  * Smooth scrolling marquee text with right-edge fade mask when content overflows.
@@ -67,24 +68,7 @@ export const MarqueeText: React.FC<{
 });
 MarqueeText.displayName = "MarqueeText";
 
-function computeEqBarScales(bars: number[], count: number): number[] {
-  const rawVals = new Array<number>(count);
-  const len = bars.length;
-  let sum = 0;
-  for (let i = 0; i < count; i++) {
-    const idx = len > 0 ? Math.min(len - 1, Math.floor((i / count) * len)) : 0;
-    const v = len > 0 ? (bars[idx] ?? 0) : 0;
-    rawVals[i] = v;
-    sum += v;
-  }
-  const avg = sum / Math.max(1, count);
-  for (let i = 0; i < count; i++) {
-    const expanded = avg + (rawVals[i] - avg) * 3.0;
-    const gained = Math.pow(Math.max(0, Math.min(1, expanded * 1.45)), 1.35);
-    rawVals[i] = Math.max(0.08, Math.min(1, gained));
-  }
-  return rawVals;
-}
+const IDLE_EQ_SCALE = 0.125;
 
 /**
  * Delicate real-audio spectrum EQ bars with adaptive ink contrast.
@@ -100,6 +84,7 @@ export const MiniEqBars: React.FC<{
   count?: number;
 }> = React.memo(({ spectrumStore, isPlaying, theme, inkMode, palette, count = 4 }) => {
   const barRefs = useRef<(HTMLDivElement | null)[]>([]);
+  const scalesRef = useRef<number[]>(Array.from({ length: count }, () => IDLE_EQ_SCALE));
 
   const barStyle = useMemo(() => {
     if (theme === "spotify") {
@@ -129,45 +114,132 @@ export const MiniEqBars: React.FC<{
     };
   }, [theme, inkMode, palette]);
 
-  useEffect(() => {
-    const applyIdle = () => {
-      for (let i = 0; i < count; i++) {
-        const el = barRefs.current[i];
-        if (el) el.style.transform = "scaleY(0.125)";
-      }
-    };
-
-    if (!isPlaying) {
-      applyIdle();
-      return;
+  useLayoutEffect(() => {
+    const prev = scalesRef.current;
+    if (prev.length !== count) {
+      scalesRef.current = Array.from(
+        { length: count },
+        (_, i) => prev[i] ?? IDLE_EQ_SCALE,
+      );
     }
+    barRefs.current.length = count;
+    for (let i = 0; i < count; i++) {
+      const el = barRefs.current[i];
+      if (el) {
+        el.style.transform = `scaleY(${scalesRef.current[i].toFixed(3)})`;
+      }
+    }
+  }, [count]);
 
-    let rafId: number | null = null;
-    let latestFrame: SpectrumFrame | null = spectrumStore.getSnapshot();
-
-    const flush = () => {
-      rafId = null;
-      if (!latestFrame) return;
-      const scales = computeEqBarScales(latestFrame.bars, count);
+  useEffect(() => {
+    const applyScalesToDom = () => {
       for (let i = 0; i < count; i++) {
         const el = barRefs.current[i];
         if (el) {
-          el.style.transform = `scaleY(${scales[i].toFixed(3)})`;
+          el.style.transform = `scaleY(${scalesRef.current[i].toFixed(3)})`;
         }
       }
     };
 
-    flush();
+    if (!isPlaying) {
+      for (let i = 0; i < count; i++) {
+        scalesRef.current[i] = IDLE_EQ_SCALE;
+      }
+      applyScalesToDom();
+      return;
+    }
+
+    const maxBarEnergy = (frame: SpectrumFrame | null): number => {
+      if (!frame || !Array.isArray(frame.bars)) return 0;
+      let m = 0;
+      for (let i = 0; i < frame.bars.length; i++) {
+        const v = frame.bars[i];
+        if (Number.isFinite(v) && v > m) m = v;
+      }
+      return m;
+    };
+
+    let rafId: number | null = null;
+    let latestFrame: SpectrumFrame = spectrumStore.getSnapshot();
+    let lastSignalAt = performance.now();
+    let lastTickAt = performance.now();
+
+    const tick = (now: number) => {
+      rafId = null;
+      if (typeof document !== "undefined" && document.hidden) return;
+
+      const dt = Math.min(0.064, Math.max(0.001, (now - lastTickAt) / 1000));
+      lastTickAt = now;
+
+      const peak = maxBarEnergy(latestFrame);
+      let targets: number[];
+      if (peak > 0.002) {
+        lastSignalAt = now;
+        targets = computeEqBarScales(latestFrame.bars, count);
+      } else if (now - lastSignalAt >= 280) {
+        targets = new Array<number>(count);
+        for (let i = 0; i < count; i++) {
+          const phase = now * 0.0042 + i * 1.35;
+          const wave =
+            0.5 + 0.5 * (0.65 * Math.sin(phase) + 0.35 * Math.cos(phase * 1.618 + i));
+          targets[i] = 0.14 + wave * 0.14;
+        }
+      } else {
+        targets = computeEqBarScales(latestFrame.bars, count);
+      }
+
+      for (let i = 0; i < count; i++) {
+        const current = scalesRef.current[i] ?? IDLE_EQ_SCALE;
+        const target = targets[i] ?? IDLE_EQ_SCALE;
+        const speed = target > current ? 22 : 13;
+        const alpha = 1 - Math.exp(-speed * dt);
+        scalesRef.current[i] = current + (target - current) * alpha;
+      }
+      applyScalesToDom();
+
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    const startLoop = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      if (rafId === null) {
+        lastTickAt = performance.now();
+        rafId = window.requestAnimationFrame(tick);
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (typeof document !== "undefined" && document.hidden) {
+        if (rafId !== null) {
+          window.cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        return;
+      }
+      latestFrame = spectrumStore.getSnapshot();
+      lastSignalAt = performance.now();
+      startLoop();
+    };
+
+    startLoop();
 
     const unsubscribe = spectrumStore.subscribe((frame) => {
       latestFrame = frame;
-      if (rafId === null) {
-        rafId = window.requestAnimationFrame(flush);
+      if (maxBarEnergy(frame) > 0.002) {
+        lastSignalAt = performance.now();
       }
+      startLoop();
     });
+
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleVisibilityChange);
+    }
 
     return () => {
       unsubscribe();
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleVisibilityChange);
+      }
       if (rafId !== null) window.cancelAnimationFrame(rafId);
     };
   }, [spectrumStore, isPlaying, count]);
@@ -180,9 +252,8 @@ export const MiniEqBars: React.FC<{
           ref={(el) => {
             barRefs.current[idx] = el;
           }}
-          className="h-[24px] w-[2.5px] origin-bottom rounded-full transition-transform duration-75 will-change-transform"
+          className="h-[24px] w-[2.5px] origin-bottom rounded-full will-change-transform"
           style={{
-            transform: "scaleY(0.125)",
             background: barStyle.background,
             boxShadow: isPlaying ? barStyle.glow : "none",
             opacity: isPlaying ? 0.98 : 0.42,

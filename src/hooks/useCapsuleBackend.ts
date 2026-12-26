@@ -304,8 +304,22 @@ export function useCapsuleBackend({
       onVisibilityChangeRef.current?.(nextVis);
     });
 
+    const handleVisibilityChange = () => {
+      if (!alive || typeof document === "undefined" || document.hidden) return;
+      const snapshot = spectrumRef.current;
+      for (const listener of spectrumListenersRef.current) {
+        listener(snapshot);
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleVisibilityChange);
+    }
+
     return () => {
       alive = false;
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleVisibilityChange);
+      }
       volumeSchedulerRef.current.flushAndDispose();
       while (unlisteners.length > 0) {
         unlisteners.pop()?.();

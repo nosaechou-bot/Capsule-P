@@ -1,6 +1,6 @@
 use crate::fs_util::atomic_write_string;
 use crate::models::{
-    AppSettings, AutoDuckAction, ClickThroughKey, DockPosition, VisibilityMode,
+    AppSettings, AutoDuckAction, BackdropRefreshRate, ClickThroughKey, DockPosition, VisibilityMode,
 };
 use crate::window_mgr;
 use std::fs;
@@ -76,6 +76,7 @@ pub struct WindowMonitorSettings {
     pub dock_position: DockPosition,
     pub visibility_mode: VisibilityMode,
     pub click_through_key: ClickThroughKey,
+    pub game_auto_click_through: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -92,6 +93,7 @@ pub fn get_window_monitor_settings(app: &AppHandle) -> WindowMonitorSettings {
                 dock_position: guard.dock_position,
                 visibility_mode: guard.visibility_mode,
                 click_through_key: guard.click_through_key,
+                game_auto_click_through: guard.game_auto_click_through,
             };
         }
     }
@@ -99,6 +101,7 @@ pub fn get_window_monitor_settings(app: &AppHandle) -> WindowMonitorSettings {
         dock_position: DockPosition::default(),
         visibility_mode: VisibilityMode::default(),
         click_through_key: ClickThroughKey::default(),
+        game_auto_click_through: true,
     }
 }
 
@@ -129,6 +132,12 @@ pub fn is_pop_on_track_change_enabled(app: &AppHandle) -> bool {
     app.try_state::<SettingsState>()
         .and_then(|s| s.0.lock().ok().map(|g| g.pop_on_track_change))
         .unwrap_or(true)
+}
+
+pub fn get_backdrop_refresh_rate(app: &AppHandle) -> BackdropRefreshRate {
+    app.try_state::<SettingsState>()
+        .and_then(|s| s.0.lock().ok().map(|g| g.backdrop_refresh_rate))
+        .unwrap_or_default()
 }
 
 pub fn get_current_settings(app: &AppHandle) -> AppSettings {

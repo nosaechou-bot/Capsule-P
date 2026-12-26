@@ -2,12 +2,14 @@ import {
   BUILTIN_EQ_PRESETS,
   EQ_PRESET_LABELS,
   type AudioSessionItem,
+  type BackdropRefreshRate,
   type DisplayMode,
   type DockPosition,
   type EqPreset,
   type InkMode,
   type MicroHudWidget,
   type SleepTimerStatus,
+  type ThemeMode,
   type VisibilityMode,
 } from "../types/ipc.ts";
 
@@ -268,8 +270,12 @@ export function computeCapsuleWindowSize(
 
   const isEdgeAutohide = visibilityMode === "edge-autohide";
   const isBottomDock = dockPosition ? isBottomEdgeDockPosition(dockPosition) : false;
-  const expandedPopoverH =
-    expandedTab === "mixer" ? 480 : expandedTab === "hud" ? 388 : 372;
+  // Max SourceMenuPopover height (~192px) + 8px gap + 36px shadow + 16px anchor padding = 252px beyond capsule body:
+  // - compact (48px): 48 + 252 = 300 -> 304
+  // - music / hud (<=208px): 208 + 252 = 460 -> 464
+  // - mixer (<=396px): 396 + 252 = 648 -> 652
+  const compactPopoverH = 304;
+  const expandedPopoverH = expandedTab === "mixer" ? 652 : 464;
 
   if (
     isEdgeAutohide &&
@@ -278,33 +284,144 @@ export function computeCapsuleWindowSize(
       effectiveMode === "pulse")
   ) {
     // Bottom-docked edge-autohide pre-allocates 480px height so opening the upward
-    // source menu or switching tabs never moves the window's top Y coordinate.
+    // source menu (compact/music/hud) or switching tabs never moves the window's top Y;
+    // only tall mixer + source menu grows above 480px so the popover is never clipped.
     if (isBottomDock) {
+      if (effectiveMode === "expanded" && expandedTab === "mixer" && sourceMenuOpen) {
+        return { width: 388, height: expandedPopoverH };
+      }
       return { width: 388, height: 480 };
+    }
+    if (effectiveMode === "expanded") {
+      if (sourceMenuOpen) return { width: 388, height: expandedPopoverH };
+      if (expandedTab === "mixer" && hasVolumeToast) return { width: 388, height: 476 };
     }
     return {
       width: 388,
-      height: effectiveMode === "expanded" && sourceMenuOpen ? expandedPopoverH : 444,
+      height: 444,
     };
   }
 
   switch (effectiveMode) {
     case "compact":
-      return { width: 388, height: sourceMenuOpen ? 236 : 96 };
+      return {
+        width: 388,
+        height: sourceMenuOpen ? compactPopoverH : hasVolumeToast ? 120 : 96,
+      };
     case "expanded":
       if (sourceMenuOpen) return { width: 388, height: expandedPopoverH };
       if (expandedTab === "mixer") {
         // CAPSULE_EXPANDED_MAX_HEIGHT (396) + vertical rootPaddingStyle (48) = 444
-        return { width: 388, height: 444 };
+        return { width: 388, height: hasVolumeToast ? 476 : 444 };
       }
-      return { width: 388, height: 260 };
+      return { width: 388, height: hasVolumeToast ? 290 : 260 };
     case "strip":
-      return { width: 256, height: hasVolumeToast ? 104 : 56 };
+      return { width: 256, height: hasVolumeToast ? 116 : 56 };
     case "pulse":
-      return { width: 364, height: hasVolumeToast ? 140 : 104 };
+      return { width: 364, height: hasVolumeToast ? 152 : 104 };
     case "waterdrop":
       return { width: 228, height: 148 };
   }
+}
+
+export function computeVolumeToastHorizontalAlign(
+  effectiveMode: DisplayMode,
+  dockPosition: DockPosition,
+): "left" | "center" | "right" {
+  if (effectiveMode === "strip" || dockPosition === "top-center") {
+    return "center";
+  }
+  if (dockPosition === "top-left" || dockPosition === "bottom-left") {
+    return "left";
+  }
+  return "right";
+}
+
+export function computeEqBarScales(bars: number[], count: number): number[] {
+  const safeCount = Number.isFinite(count) ? Math.floor(count) : 0;
+  if (safeCount <= 0) return [];
+  if (!Array.isArray(bars) || bars.length === 0) {
+    return Array<number>(safeCount).fill(0.08);
+  }
+
+  const len = bars.length;
+  const pooled = new Array<number>(safeCount);
+  let sensSum = 0;
+
+  for (let i = 0; i < safeCount; i++) {
+    const start = Math.floor((i * len) / safeCount);
+    const end = Math.min(len, Math.max(start + 1, Math.floor(((i + 1) * len) / safeCount)));
+    let bucketMax = 0;
+    let bucketSum = 0;
+    for (let j = start; j < end; j++) {
+      const raw = bars[j];
+      const v = Number.isFinite(raw) ? Math.max(0, Math.min(1, raw)) : 0;
+      if (v > bucketMax) bucketMax = v;
+      bucketSum += v;
+    }
+    const bucketMean = bucketSum / (end - start);
+    const blended = bucketMax * 0.65 + bucketMean * 0.35;
+    const sens = Math.pow(blended, 0.72);
+    pooled[i] = sens;
+    sensSum += sens;
+  }
+
+  const mean = sensSum / safeCount;
+  if (mean <= 0.0001) {
+    return Array<number>(safeCount).fill(0.08);
+  }
+
+  const contrastGain = 1.35 - 0.35 * mean;
+  const out = new Array<number>(safeCount);
+  for (let i = 0; i < safeCount; i++) {
+    const contrasted = Math.max(0, mean + (pooled[i] - mean) * contrastGain);
+    const compressed =
+      contrasted <= 0.72
+        ? contrasted
+        : 0.72 + (0.24 * (contrasted - 0.72)) / (0.24 + (contrasted - 0.72));
+    out[i] = Math.max(0.08, Math.min(0.96, 0.08 + compressed * 0.92));
+  }
+  return out;
+}
+
+export interface PlaybackPopEvaluation {
+  nextKey: string;
+  nextIsPlaying: boolean;
+  shouldPop: boolean;
+}
+
+export function evaluatePlaybackPopTransition(
+  prevKey: string,
+  prevIsPlaying: boolean,
+  media: {
+    title: string;
+    artist: string;
+    sourceAppId?: string;
+    isPlaying: boolean;
+  },
+  popOnTrackChange: boolean,
+): PlaybackPopEvaluation {
+  const title = media.title.trim();
+  const artist = media.artist.trim();
+  const sourceAppId = (media.sourceAppId ?? "").trim();
+  const hasTrackMetadata = Boolean(title || artist);
+  const hasIdentity = Boolean(hasTrackMetadata || sourceAppId);
+  const nextKey = hasTrackMetadata ? `${media.title}::${media.artist}` : "";
+  const nextIsPlaying = media.isPlaying;
+
+  if (!popOnTrackChange) {
+    return { nextKey, nextIsPlaying, shouldPop: false };
+  }
+
+  const trackChanged = Boolean(prevKey && nextKey && prevKey !== nextKey);
+  const pausedNow = prevIsPlaying && !nextIsPlaying && hasTrackMetadata;
+  const startedOrResumed = !prevIsPlaying && nextIsPlaying && hasIdentity;
+
+  return {
+    nextKey,
+    nextIsPlaying,
+    shouldPop: trackChanged || pausedNow || startedOrResumed,
+  };
 }
 
 // ============================================================================
@@ -457,5 +574,411 @@ export function computeContinuousSliderGeometry(
     thumbOffsetCss,
     fillFractionInsideThumb: ratio,
   };
+}
+
+// ============================================================================
+// GitHub Releases Semver & URL Validation Helpers (Mirrors Rust updater.rs)
+// ============================================================================
+
+export interface ParsedSemver {
+  major: number;
+  minor: number;
+  patch: number;
+  prerelease: string | null;
+}
+
+export function parseSemver(raw: string): ParsedSemver | null {
+  if (typeof raw !== "string") return null;
+  let s = raw.trim();
+  if (s.startsWith("v") || s.startsWith("V")) {
+    s = s.slice(1);
+  }
+  const plusIdx = s.indexOf("+");
+  if (plusIdx !== -1) {
+    s = s.slice(0, plusIdx);
+  }
+  let prerelease: string | null = null;
+  const dashIdx = s.indexOf("-");
+  if (dashIdx !== -1) {
+    prerelease = s.slice(dashIdx + 1);
+    if (prerelease.length === 0) return null;
+    s = s.slice(0, dashIdx);
+  }
+  const parts = s.split(".");
+  if (parts.length !== 3) return null;
+  if (!parts.every((p) => /^\d+$/.test(p))) return null;
+  const major = Number.parseInt(parts[0], 10);
+  const minor = Number.parseInt(parts[1], 10);
+  const patch = Number.parseInt(parts[2], 10);
+  if (
+    !Number.isSafeInteger(major) ||
+    !Number.isSafeInteger(minor) ||
+    !Number.isSafeInteger(patch)
+  ) {
+    return null;
+  }
+  return { major, minor, patch, prerelease };
+}
+
+function comparePrerelease(a: string, b: string): number {
+  const aParts = a.split(".");
+  const bParts = b.split(".");
+  const len = Math.max(aParts.length, bParts.length);
+  for (let i = 0; i < len; i++) {
+    if (i >= aParts.length) return -1;
+    if (i >= bParts.length) return 1;
+    const pa = aParts[i];
+    const pb = bParts[i];
+    const aNum = /^\d+$/.test(pa);
+    const bNum = /^\d+$/.test(pb);
+    if (aNum && bNum) {
+      const na = Number.parseInt(pa, 10);
+      const nb = Number.parseInt(pb, 10);
+      if (na !== nb) return na < nb ? -1 : 1;
+    } else if (aNum !== bNum) {
+      return aNum ? -1 : 1;
+    } else if (pa !== pb) {
+      return pa < pb ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+export function isNewerVersion(current: string, latest: string): boolean {
+  const cur = parseSemver(current);
+  const lat = parseSemver(latest);
+  if (!cur || !lat) return false;
+  if (lat.major !== cur.major) return lat.major > cur.major;
+  if (lat.minor !== cur.minor) return lat.minor > cur.minor;
+  if (lat.patch !== cur.patch) return lat.patch > cur.patch;
+  if (cur.prerelease !== null && lat.prerelease === null) return true;
+  if (cur.prerelease === null) return false;
+  return comparePrerelease(cur.prerelease, lat.prerelease!) < 0;
+}
+
+export function isAllowedGithubReleaseUrl(url: string): boolean {
+  if (typeof url !== "string" || url.length === 0 || /\s/.test(url)) {
+    return false;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
+    return false;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host === "github.com") {
+    return (
+      parsed.pathname === "/nosaechou-bot/Capsule-P/releases" ||
+      parsed.pathname.startsWith("/nosaechou-bot/Capsule-P/releases/")
+    );
+  }
+  if (host === "api.github.com") {
+    return parsed.pathname === "/repos/nosaechou-bot/Capsule-P/releases/latest";
+  }
+  if (
+    host === "objects.githubusercontent.com" ||
+    host === "release-assets.githubusercontent.com"
+  ) {
+    return parsed.pathname.startsWith("/");
+  }
+  return false;
+}
+
+// ============================================================================
+// Adaptive Backdrop Capture Polling Schedule (30Hz / 60Hz / Display Max, 10Hz Idle)
+// ============================================================================
+
+export const BACKDROP_IDLE_HZ = 10;
+export const BACKDROP_IDLE_INTERVAL_MS = 100;
+export const BACKDROP_IDLE_HOLD_MS = 400;
+
+export interface BackdropPollSchedule {
+  targetHz: number;
+  intervalMs: number;
+  useRaf: boolean;
+}
+
+export function resolveActiveBackdropHz(
+  mode: BackdropRefreshRate,
+  displayMaxHz: number,
+): number {
+  const safeDisplayHz = Number.isFinite(displayMaxHz)
+    ? Math.max(30, Math.min(360, Math.round(displayMaxHz)))
+    : 60;
+  if (mode === "30hz") return 30;
+  if (mode === "60hz") return 60;
+  return safeDisplayHz;
+}
+
+export function computeBackdropPollSchedule(input: {
+  mode: BackdropRefreshRate;
+  displayMaxHz: number;
+  isMotionBoost: boolean;
+  msSinceLastChange: number;
+  hasLiveBackdrop: boolean;
+}): BackdropPollSchedule {
+  const isActive =
+    !input.hasLiveBackdrop ||
+    input.isMotionBoost ||
+    input.msSinceLastChange < BACKDROP_IDLE_HOLD_MS;
+
+  if (!isActive) {
+    return {
+      targetHz: BACKDROP_IDLE_HZ,
+      intervalMs: BACKDROP_IDLE_INTERVAL_MS,
+      useRaf: false,
+    };
+  }
+
+  const activeHz = resolveActiveBackdropHz(input.mode, input.displayMaxHz);
+  const intervalMs = Math.max(4, Math.round(1000 / activeHz));
+  return {
+    targetHz: activeHz,
+    intervalMs,
+    useRaf: input.mode === "auto",
+  };
+}
+
+// ============================================================================
+// Floating Popover Optical Surface Tokens (Glare-Free & Ink-Synchronized)
+// ============================================================================
+
+export interface PopoverGlassVisuals {
+  effectiveInkMode: InkMode;
+  background: string;
+  backdropFilter?: string;
+  boxShadow: string;
+  outerElevationShadow: string;
+  sheenBackground: string;
+  spotlightBackground: string;
+  spotlightIdleOpacity: number;
+  spotlightActiveOpacity: number;
+}
+
+/**
+ * Resolves optical surface tokens for lightweight non-WebGL floating popovers
+ * (SourceMenuPopover, Output Device menu, Volume Toast). Keeps opacity high
+ * enough to prevent bright white desktop windows from washing out text, syncs
+ * `effectiveInkMode` with the parent capsule, and caps sheen/spotlight intensity
+ * so opening a popover never flashes overly bright.
+ */
+export function resolvePopoverGlassVisuals(params: {
+  theme: ThemeMode;
+  inkMode: InkMode;
+  reducedTransparency: boolean;
+  highContrast: boolean;
+  dynamicRim?: string;
+}): PopoverGlassVisuals {
+  const { theme, inkMode, reducedTransparency, highContrast, dynamicRim } = params;
+  const effectiveInkMode: InkMode = theme === "liquid-glass" ? inkMode : "light";
+
+  if (theme === "spotify") {
+    return {
+      effectiveInkMode: "light",
+      background: reducedTransparency
+        ? "rgba(14, 16, 15, 0.98)"
+        : "linear-gradient(164deg, rgba(20, 23, 21, 0.94) 0%, rgba(10, 12, 11, 0.97) 100%)",
+      backdropFilter: reducedTransparency ? undefined : "blur(18px) saturate(160%)",
+      boxShadow: highContrast
+        ? "inset 0 0 0 1.5px #1DB954"
+        : [
+            "inset 0 1px 0.5px rgba(29, 185, 84, 0.48)",
+            "inset 0 -1px 1px rgba(255, 255, 255, 0.10)",
+            "inset 0 0 0 1px rgba(29, 185, 84, 0.30)",
+          ].join(", "),
+      outerElevationShadow:
+        "0 14px 30px -6px rgba(0, 0, 0, 0.62), 0 0 18px -6px rgba(29, 185, 84, 0.24)",
+      sheenBackground:
+        "radial-gradient(120% 90% at 15% 0%, rgba(255, 255, 255, 0.08) 0%, rgba(255, 255, 255, 0.02) 45%, transparent 75%)",
+      spotlightBackground:
+        "radial-gradient(circle 135px at var(--mx) var(--my), rgba(29, 185, 84, 0.14), transparent 68%)",
+      spotlightIdleOpacity: 0,
+      spotlightActiveOpacity: 0.8,
+    };
+  }
+
+  if (theme === "dynamic") {
+    const rim = dynamicRim ?? "rgba(255, 255, 255, 0.24)";
+    return {
+      effectiveInkMode: "light",
+      background: reducedTransparency
+        ? "rgba(16, 18, 26, 0.98)"
+        : "linear-gradient(164deg, rgba(22, 24, 34, 0.92) 0%, rgba(12, 14, 22, 0.96) 100%)",
+      backdropFilter: reducedTransparency ? undefined : "blur(18px) saturate(165%)",
+      boxShadow: highContrast
+        ? `inset 0 0 0 1.5px ${rim}`
+        : [
+            `inset 0 1px 0.5px ${rim}`,
+            "inset 0 -1px 1px rgba(255, 255, 255, 0.08)",
+            "inset 0 0 0 0.75px rgba(255, 255, 255, 0.14)",
+          ].join(", "),
+      outerElevationShadow:
+        "0 16px 36px -6px rgba(0, 0, 0, 0.50), 0 4px 14px -2px rgba(0, 0, 0, 0.32)",
+      sheenBackground:
+        "radial-gradient(120% 90% at 15% 0%, rgba(255, 255, 255, 0.08) 0%, rgba(255, 255, 255, 0.02) 45%, transparent 75%)",
+      spotlightBackground:
+        "radial-gradient(circle 140px at var(--mx) var(--my), rgba(255, 255, 255, 0.07), transparent 70%)",
+      spotlightIdleOpacity: 0,
+      spotlightActiveOpacity: 0.8,
+    };
+  }
+
+  // theme === "liquid-glass"
+  if (reducedTransparency) {
+    return effectiveInkMode === "dark"
+      ? {
+          effectiveInkMode: "dark",
+          background: "rgba(236, 240, 248, 0.98)",
+          boxShadow: "inset 0 0 0 1px rgba(15, 23, 42, 0.22)",
+          outerElevationShadow:
+            "0 14px 32px -6px rgba(15, 23, 42, 0.20), 0 4px 12px -2px rgba(15, 23, 42, 0.12)",
+          sheenBackground: "none",
+          spotlightBackground: "none",
+          spotlightIdleOpacity: 0,
+          spotlightActiveOpacity: 0,
+        }
+      : {
+          effectiveInkMode: "light",
+          background: "rgba(14, 18, 28, 0.96)",
+          boxShadow: "inset 0 0 0 1px rgba(255, 255, 255, 0.24)",
+          outerElevationShadow:
+            "0 16px 36px -6px rgba(0, 0, 0, 0.50), 0 4px 14px -2px rgba(0, 0, 0, 0.32)",
+          sheenBackground: "none",
+          spotlightBackground: "none",
+          spotlightIdleOpacity: 0,
+          spotlightActiveOpacity: 0,
+        };
+  }
+
+  if (effectiveInkMode === "dark") {
+    const perimeter = highContrast ? "rgba(15, 23, 42, 0.55)" : "rgba(15, 23, 42, 0.14)";
+    return {
+      effectiveInkMode: "dark",
+      background:
+        "linear-gradient(164deg, rgba(232, 237, 246, 0.90) 0%, rgba(220, 227, 239, 0.93) 100%)",
+      backdropFilter: "blur(18px) saturate(150%)",
+      boxShadow: [
+        "inset 0 1px 0.5px 0 rgba(255, 255, 255, 0.72)",
+        "inset 0 -1px 0.5px 0 rgba(15, 23, 42, 0.09)",
+        `inset 0 0 0 ${highContrast ? "1.5px" : "0.75px"} ${perimeter}`,
+        "inset 0 0 14px 0 rgba(255, 255, 255, 0.12)",
+      ].join(", "),
+      outerElevationShadow:
+        "0 14px 32px -6px rgba(15, 23, 42, 0.20), 0 4px 12px -2px rgba(15, 23, 42, 0.12)",
+      sheenBackground:
+        "radial-gradient(120% 90% at 15% 0%, rgba(255, 255, 255, 0.14) 0%, rgba(255, 255, 255, 0.03) 45%, transparent 75%)",
+      spotlightBackground:
+        "radial-gradient(circle 145px at var(--mx) var(--my), rgba(15, 23, 42, 0.045), transparent 72%)",
+      spotlightIdleOpacity: 0,
+      spotlightActiveOpacity: 0.85,
+    };
+  }
+
+  const perimeter = highContrast ? "rgba(255, 255, 255, 0.72)" : "rgba(255, 255, 255, 0.16)";
+  return {
+    effectiveInkMode: "light",
+    background:
+      "linear-gradient(164deg, rgba(20, 24, 34, 0.88) 0%, rgba(13, 16, 24, 0.92) 100%)",
+    backdropFilter: "blur(18px) saturate(165%)",
+    boxShadow: [
+      "inset 0 1px 0.5px 0 rgba(255, 255, 255, 0.34)",
+      "inset 0 -1px 0.5px 0 rgba(255, 255, 255, 0.10)",
+      `inset 0 0 0 ${highContrast ? "1.5px" : "0.75px"} ${perimeter}`,
+      "inset 0 0 14px 0 rgba(255, 255, 255, 0.05)",
+    ].join(", "),
+    outerElevationShadow:
+      "0 16px 36px -6px rgba(0, 0, 0, 0.48), 0 4px 14px -2px rgba(0, 0, 0, 0.30)",
+    sheenBackground:
+      "radial-gradient(120% 90% at 15% 0%, rgba(255, 255, 255, 0.08) 0%, rgba(255, 255, 255, 0.02) 45%, transparent 75%)",
+    spotlightBackground:
+      "radial-gradient(circle 145px at var(--mx) var(--my), rgba(255, 255, 255, 0.07), rgba(186, 230, 253, 0.02) 42%, transparent 72%)",
+    spotlightIdleOpacity: 0,
+    spotlightActiveOpacity: 0.85,
+  };
+}
+
+// ============================================================================
+// Visible UI Hit-Region Normalization (Transparent Window Click-Through Sync)
+// ============================================================================
+
+export interface CapsuleHitRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * Sanitizes, clamps (optionally against the current window viewport), rounds outward
+ * to enclosing integer CSS pixels, and deterministically sorts visible interactive
+ * UI rectangles reported to the native Win32 hit-test monitor.
+ */
+export function normalizeCapsuleHitRects(
+  rects: readonly CapsuleHitRect[],
+  viewport?: { width: number; height: number },
+): CapsuleHitRect[] {
+  const hasViewport =
+    Boolean(viewport) &&
+    Number.isFinite(viewport!.width) &&
+    Number.isFinite(viewport!.height) &&
+    viewport!.width > 0 &&
+    viewport!.height > 0;
+  const maxW = hasViewport ? viewport!.width : Number.POSITIVE_INFINITY;
+  const maxH = hasViewport ? viewport!.height : Number.POSITIVE_INFINITY;
+
+  const out: CapsuleHitRect[] = [];
+  for (const r of rects) {
+    if (
+      !Number.isFinite(r.x) ||
+      !Number.isFinite(r.y) ||
+      !Number.isFinite(r.width) ||
+      !Number.isFinite(r.height) ||
+      r.width < 2 ||
+      r.height < 2
+    ) {
+      continue;
+    }
+    const left = Math.max(0, Math.floor(r.x));
+    const top = Math.max(0, Math.floor(r.y));
+    const right = Math.min(maxW, Math.ceil(r.x + r.width));
+    const bottom = Math.min(maxH, Math.ceil(r.y + r.height));
+    const width = right - left;
+    const height = bottom - top;
+    if (width < 2 || height < 2) continue;
+    out.push({ x: left, y: top, width, height });
+  }
+
+  out.sort((a, b) => a.y - b.y || a.x - b.x || a.width - b.width || a.height - b.height);
+  return out;
+}
+
+/**
+ * Compares two normalized hit-rect lists within a small pixel tolerance to avoid
+ * redundant IPC traffic when layout geometry has not meaningfully changed.
+ */
+export function areCapsuleHitRectsEqual(
+  a: readonly CapsuleHitRect[],
+  b: readonly CapsuleHitRect[],
+  tolerancePx = 1,
+): boolean {
+  if (a.length !== b.length) return false;
+  const tol = Math.max(0, tolerancePx);
+  for (let i = 0; i < a.length; i++) {
+    const ra = a[i];
+    const rb = b[i];
+    if (
+      Math.abs(ra.x - rb.x) > tol ||
+      Math.abs(ra.y - rb.y) > tol ||
+      Math.abs(ra.width - rb.width) > tol ||
+      Math.abs(ra.height - rb.height) > tol
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 

@@ -65,6 +65,20 @@ fn state_lock() -> &'static RwLock<MediaState> {
     MEDIA_STATE.get_or_init(|| RwLock::new(MediaState::default()))
 }
 
+pub(crate) fn should_pop_on_media_transition(prev: &MediaState, next: &MediaState) -> bool {
+    let has_identity = !next.title.trim().is_empty()
+        || !next.artist.trim().is_empty()
+        || !next.source_app_id.trim().is_empty();
+    let has_track_identity = !next.title.trim().is_empty() || !next.artist.trim().is_empty();
+
+    let track_changed =
+        (prev.title != next.title || prev.artist != next.artist) && has_track_identity;
+    let paused_now = prev.is_playing && !next.is_playing && has_track_identity;
+    let started_or_resumed = !prev.is_playing && next.is_playing && has_identity;
+
+    track_changed || paused_now || started_or_resumed
+}
+
 pub fn get_current_source_name() -> Option<String> {
     let guard = state_lock().read().ok()?;
     let name = guard.source_name.trim();
@@ -609,15 +623,7 @@ pub fn start_smtc_watcher(app: tauri::AppHandle) {
                         next_state.thumbnail_base64 = last_state.thumbnail_base64.take();
                     }
 
-                    let track_changed = (last_state.title != next_state.title
-                        || last_state.artist != next_state.artist)
-                        && (!next_state.title.trim().is_empty()
-                            || !next_state.artist.trim().is_empty());
-
-                    let paused_now = last_state.is_playing
-                        && !next_state.is_playing
-                        && (!next_state.title.trim().is_empty()
-                            || !next_state.artist.trim().is_empty());
+                    let should_pop = should_pop_on_media_transition(&last_state, &next_state);
 
                     let source_changed = (last_state.source_name != next_state.source_name
                         || last_state.source_app_id != next_state.source_app_id)
@@ -629,7 +635,7 @@ pub fn start_smtc_watcher(app: tauri::AppHandle) {
                     }
                     emit_media_state(&app, &next_state);
 
-                    if track_changed || paused_now {
+                    if should_pop {
                         crate::window_mgr::trigger_track_change_pop_internal(&app);
                     }
 
@@ -846,4 +852,71 @@ pub async fn media_select_source(app: tauri::AppHandle, source_id: String) -> Re
 #[tauri::command]
 pub async fn media_select_source(_app: tauri::AppHandle, _source_id: String) -> Result<(), String> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn media(title: &str, artist: &str, source_app_id: &str, is_playing: bool) -> MediaState {
+        MediaState {
+            title: title.to_string(),
+            artist: artist.to_string(),
+            source_app_id: source_app_id.to_string(),
+            is_playing,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn start_or_resume_pops_when_identity_present() {
+        let prev = media("Song A", "Artist A", "Spotify.exe", false);
+        let next = media("Song A", "Artist A", "Spotify.exe", true);
+        assert!(should_pop_on_media_transition(&prev, &next));
+
+        // Even if only source_app_id is populated when playback starts
+        let prev_empty_meta = media("", "", "", false);
+        let next_source_only = media("", "", "Spotify.exe", true);
+        assert!(should_pop_on_media_transition(&prev_empty_meta, &next_source_only));
+    }
+
+    #[test]
+    fn pause_pops_when_track_identity_present() {
+        let prev = media("Song A", "Artist A", "Spotify.exe", true);
+        let next = media("Song A", "Artist A", "Spotify.exe", false);
+        assert!(should_pop_on_media_transition(&prev, &next));
+    }
+
+    #[test]
+    fn track_change_pops_when_playing_or_paused() {
+        let prev = media("Song A", "Artist A", "Spotify.exe", true);
+        let next = media("Song B", "Artist A", "Spotify.exe", true);
+        assert!(should_pop_on_media_transition(&prev, &next));
+
+        let prev_paused = media("Song A", "Artist A", "Spotify.exe", false);
+        let next_paused = media("Song B", "Artist A", "Spotify.exe", false);
+        assert!(should_pop_on_media_transition(&prev_paused, &next_paused));
+    }
+
+    #[test]
+    fn idle_or_unchanged_state_does_not_pop() {
+        let prev = media("Song A", "Artist A", "Spotify.exe", true);
+        let next = media("Song A", "Artist A", "Spotify.exe", true);
+        assert!(!should_pop_on_media_transition(&prev, &next));
+
+        let idle_prev = media("", "", "", false);
+        let idle_next = media("", "", "", false);
+        assert!(!should_pop_on_media_transition(&idle_prev, &idle_next));
+    }
+
+    #[test]
+    fn empty_identity_does_not_pop() {
+        let prev = media("", "", "", false);
+        let next = media("   ", "  ", "   ", true);
+        assert!(!should_pop_on_media_transition(&prev, &next));
+
+        let playing_prev = media("Song A", "Artist A", "Spotify.exe", true);
+        let cleared_next = media("", "", "", false);
+        assert!(!should_pop_on_media_transition(&playing_prev, &cleared_next));
+    }
 }

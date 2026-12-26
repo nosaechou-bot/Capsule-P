@@ -39,20 +39,28 @@ import {
   CAPSULE_EXPANDED_MAX_HEIGHT,
   CAPSULE_EXPANDED_MIN_HEIGHT,
   CAPSULE_EXPANDED_PADDING_Y,
+  areCapsuleHitRectsEqual,
   computeCapsuleWindowSize,
   computeExpandedCapsuleHeight,
+  computeVolumeToastHorizontalAlign,
   dockFlexAlign,
+  evaluatePlaybackPopTransition,
   findMatchingAudioSession,
   formatSleepTimerStatus,
   formatTime,
   isBottomEdgeDockPosition,
   isTopDockPosition,
+  normalizeCapsuleHitRects,
   normalizeThumb,
+  type CapsuleHitRect,
 } from "../utils/capsuleLogic";
 import { useCapsuleBackend } from "../hooks/useCapsuleBackend";
 import { usePomodoro } from "../hooks/usePomodoro";
 import { useI18n } from "../i18n";
-import type { ViscousShaderParams } from "./LiquidGlassWebGL";
+import {
+  configureBackdropRefreshRate,
+  type ViscousShaderParams,
+} from "./LiquidGlassWebGL";
 import {
   GlassBeadSlider,
   LIQUID_MORPH_SPRING,
@@ -85,6 +93,24 @@ export const CapsuleView: React.FC<CapsuleViewProps> = ({
   const paletteRafRef = useRef<number | null>(null);
   const [inkMode, setInkMode] = useState<InkMode>("light");
   const [isLiveWebGL, setIsLiveWebGL] = useState<boolean>(false);
+  const displayMaxHzRef = useRef<number>(60);
+
+  useEffect(() => {
+    let active = true;
+    configureBackdropRefreshRate(settings.backdropRefreshRate, displayMaxHzRef.current);
+    invoke<number>("get_display_max_refresh_rate")
+      .then((hz) => {
+        if (!active || !Number.isFinite(hz) || hz < 30) return;
+        displayMaxHzRef.current = Math.round(hz);
+        configureBackdropRefreshRate(settings.backdropRefreshRate, displayMaxHzRef.current);
+      })
+      .catch(() => {
+        // Keep fallback 60Hz outside Tauri runtime
+      });
+    return () => {
+      active = false;
+    };
+  }, [settings.backdropRefreshRate]);
 
   // Interactive UI states
   const [isHovered, setIsHovered] = useState(false);
@@ -146,10 +172,22 @@ export const CapsuleView: React.FC<CapsuleViewProps> = ({
   const trackPopTimerRef = useRef<number | null>(null);
   const sourceMenuRef = useRef<HTMLDivElement | null>(null);
 
+  const rootContainerRef = useRef<HTMLDivElement | null>(null);
+  const lastSentHitRectsRef = useRef<CapsuleHitRect[] | null>(null);
+
   const handleBackendVisibilityChange = useCallback((visible: boolean) => {
+    if (expandTimerRef.current) {
+      window.clearTimeout(expandTimerRef.current);
+      expandTimerRef.current = null;
+    }
+    if (collapseTimerRef.current) {
+      window.clearTimeout(collapseTimerRef.current);
+      collapseTimerRef.current = null;
+    }
     if (!visible) {
       setSourceMenuOpen(false);
       setHoverExpanded(false);
+      setIsHovered(false);
     } else {
       replayViscousTriggerRef.current();
     }
@@ -276,25 +314,30 @@ export const CapsuleView: React.FC<CapsuleViewProps> = ({
     };
   }, [media.thumbnailBase64]);
 
-  // Track change detection -> Pop on track change
+  // Track change, pause, and playback start/resume detection -> Pop/reveal capsule
   useEffect(() => {
-    const key = `${media.title}::${media.artist}`;
-    if (!media.title) return;
+    const { nextKey, nextIsPlaying, shouldPop } = evaluatePlaybackPopTransition(
+      lastTrackKeyRef.current,
+      prevIsPlayingRef.current,
+      {
+        title: media.title,
+        artist: media.artist,
+        sourceAppId: media.sourceAppId,
+        isPlaying: media.isPlaying,
+      },
+      settings.popOnTrackChange,
+    );
 
-    const pausedNow = prevIsPlayingRef.current && !media.isPlaying;
-    prevIsPlayingRef.current = media.isPlaying;
+    lastTrackKeyRef.current = nextKey;
+    prevIsPlayingRef.current = nextIsPlaying;
 
-    if (
-      settings.popOnTrackChange &&
-      ((lastTrackKeyRef.current && lastTrackKeyRef.current !== key) || pausedNow)
-    ) {
+    if (shouldPop) {
       setTrackPopActive(true);
       setIsSleeping(false);
       if (trackPopTimerRef.current) window.clearTimeout(trackPopTimerRef.current);
       trackPopTimerRef.current = window.setTimeout(() => setTrackPopActive(false), 3200);
     }
-    lastTrackKeyRef.current = key;
-  }, [media.title, media.artist, media.isPlaying, settings.popOnTrackChange]);
+  }, [media.title, media.artist, media.sourceAppId, media.isPlaying, settings.popOnTrackChange]);
 
   // Pause Auto-Sleep timer
   useEffect(() => {
@@ -627,6 +670,138 @@ export const CapsuleView: React.FC<CapsuleViewProps> = ({
     settings.dockPosition,
   ]);
 
+  // Synchronize exact visible interactive UI rectangles (in untransformed CSS viewport px)
+  // to Rust so transparent window padding & empty space pass 100% of clicks through to apps behind.
+  useLayoutEffect(() => {
+    const sendHitRects = (rects: CapsuleHitRect[]) => {
+      const prev = lastSentHitRectsRef.current;
+      if (prev && areCapsuleHitRectsEqual(prev, rects, 1)) {
+        return;
+      }
+      lastSentHitRectsRef.current = rects;
+      invoke("update_capsule_hit_rects", { rects }).catch(() => {});
+    };
+
+    if (isSlideHidden) {
+      sendHitRects([]);
+      return;
+    }
+
+    const wrapper = viscousWrapperRef.current;
+    if (!wrapper) return;
+
+    const getUntransformedLayoutRect = (el: HTMLElement): CapsuleHitRect => {
+      let x = 0;
+      let y = 0;
+      let cur: HTMLElement | null = el;
+      while (cur) {
+        x += cur.offsetLeft - cur.scrollLeft;
+        y += cur.offsetTop - cur.scrollTop;
+        cur = cur.offsetParent as HTMLElement | null;
+      }
+      return {
+        x,
+        y,
+        width: el.offsetWidth,
+        height: el.offsetHeight,
+      };
+    };
+
+    let rafId: number | null = null;
+    const observedEls = new Set<HTMLElement>();
+    let resizeObserver: ResizeObserver | null = null;
+
+    const measureAndSync = () => {
+      rafId = null;
+      const nodes = wrapper.querySelectorAll<HTMLElement>('[data-capsule-hit-region="true"]');
+      const rawRects: CapsuleHitRect[] = [];
+      const activeNodes = new Set<HTMLElement>();
+
+      nodes.forEach((el) => {
+        if (
+          el.dataset.capsuleHitKind === "source-menu" &&
+          (!sourceMenuOpen || !sourceMenuReady)
+        ) {
+          return;
+        }
+        activeNodes.add(el);
+        rawRects.push(getUntransformedLayoutRect(el));
+      });
+
+      if (resizeObserver) {
+        for (const oldEl of observedEls) {
+          if (!activeNodes.has(oldEl) && oldEl !== rootContainerRef.current) {
+            resizeObserver.unobserve(oldEl);
+            observedEls.delete(oldEl);
+          }
+        }
+        for (const el of activeNodes) {
+          if (!observedEls.has(el)) {
+            resizeObserver.observe(el);
+            observedEls.add(el);
+          }
+        }
+      }
+
+      const viewport =
+        typeof window !== "undefined"
+          ? { width: window.innerWidth, height: window.innerHeight }
+          : undefined;
+      sendHitRects(normalizeCapsuleHitRects(rawRects, viewport));
+    };
+
+    const scheduleMeasure = () => {
+      if (rafId === null) {
+        rafId = window.requestAnimationFrame(measureAndSync);
+      }
+    };
+
+    if (typeof ResizeObserver !== "undefined") {
+      resizeObserver = new ResizeObserver(scheduleMeasure);
+      if (rootContainerRef.current) {
+        resizeObserver.observe(rootContainerRef.current);
+        observedEls.add(rootContainerRef.current);
+      }
+    }
+
+    measureAndSync();
+
+    const mutationObserver =
+      typeof MutationObserver !== "undefined"
+        ? new MutationObserver(scheduleMeasure)
+        : null;
+    mutationObserver?.observe(wrapper, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["data-capsule-hit-region", "data-capsule-hit-kind"],
+    });
+
+    window.addEventListener("resize", scheduleMeasure);
+
+    return () => {
+      window.removeEventListener("resize", scheduleMeasure);
+      mutationObserver?.disconnect();
+      resizeObserver?.disconnect();
+      observedEls.clear();
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
+    };
+  }, [
+    isSlideHidden,
+    effectiveMode,
+    expandedTab,
+    sourceMenuOpen,
+    sourceMenuReady,
+    isHovered,
+    trackPopActive,
+    settings.dockPosition,
+    settings.visibilityMode,
+    audioSessions.length,
+    measuredExpandedHeight,
+  ]);
+
   const isLiquidGlassTheme = settings.theme === "liquid-glass";
   // Skip redundant per-button SVG displacement filters when live WebGL2 backdrop is active
   const buttonRefractEnabled = isLiquidGlassTheme && !isLiveWebGL;
@@ -901,15 +1076,22 @@ export const CapsuleView: React.FC<CapsuleViewProps> = ({
     return dockFlexAlign(settings.dockPosition);
   }, [effectiveMode, settings.dockPosition]);
 
+  const toastAlign = useMemo(
+    () => computeVolumeToastHorizontalAlign(effectiveMode, settings.dockPosition),
+    [effectiveMode, settings.dockPosition],
+  );
+
   const toastAlignClass = useMemo(() => {
-    if (settings.dockPosition === "top-left" || settings.dockPosition === "bottom-left") {
-      return "left-0";
+    switch (toastAlign) {
+      case "left":
+        return "w-max left-0 flex justify-start";
+      case "right":
+        return "w-max right-0 flex justify-end";
+      case "center":
+      default:
+        return "w-max left-1/2 -translate-x-1/2 flex justify-center";
     }
-    if (settings.dockPosition === "top-right" || settings.dockPosition === "bottom-right") {
-      return "right-0";
-    }
-    return "left-1/2 -translate-x-1/2";
-  }, [settings.dockPosition]);
+  }, [toastAlign]);
 
   const hasSleepStatus = Boolean(formatSleepTimerStatus(sleepTimer));
   const estimatedExpandedHeight = useMemo(
@@ -983,6 +1165,7 @@ export const CapsuleView: React.FC<CapsuleViewProps> = ({
 
   return (
     <div
+      ref={rootContainerRef}
       className={`relative flex h-full w-full bg-transparent ${rootAlignClass}`}
       style={rootPaddingStyle}
     >
@@ -1010,6 +1193,7 @@ export const CapsuleView: React.FC<CapsuleViewProps> = ({
               className="flex h-[28px] w-[216px] items-center justify-center"
             >
               {isHovered || trackPopActive ? (
+                <div data-capsule-hit-region="true" className="h-[28px] w-[216px]">
                 <LiquidGlassSurface
                   theme={settings.theme}
                   dynamicPalette={palette}
@@ -1064,9 +1248,11 @@ export const CapsuleView: React.FC<CapsuleViewProps> = ({
                     </div>
                   </div>
                 </LiquidGlassSurface>
+                </div>
               ) : (
                 <div
                   ref={stripGlowRef}
+                  data-capsule-hit-region="true"
                   onClick={handlePlayPause}
                   className="relative h-[6px] w-[208px] cursor-pointer overflow-hidden rounded-full border border-white/25 bg-[#0d111c]/80"
                   style={{
@@ -1089,6 +1275,7 @@ export const CapsuleView: React.FC<CapsuleViewProps> = ({
           ) : effectiveMode === "pulse" ? (
             <motion.div
               key="mode-pulse"
+              data-capsule-hit-region="true"
               initial={{ opacity: 0, scale: 0.92 }}
               animate={{ opacity: isSleeping ? 0.48 : 1, scale: 1 }}
               exit={{ opacity: 0, scale: 0.92 }}
@@ -1159,6 +1346,7 @@ export const CapsuleView: React.FC<CapsuleViewProps> = ({
             >
               <div
                 ref={waterdropPulseRef}
+                data-capsule-hit-region="true"
                 className="transition-transform duration-75 will-change-transform"
               >
                 <LiquidGlassSurface
@@ -1229,6 +1417,7 @@ export const CapsuleView: React.FC<CapsuleViewProps> = ({
             <motion.div
               key="mode-capsule"
               ref={sourceMenuRef}
+              data-capsule-hit-region="true"
               initial={{
                 opacity: 0,
                 scale: 0.95,
@@ -1622,6 +1811,7 @@ export const CapsuleView: React.FC<CapsuleViewProps> = ({
                 {sourceMenuOpen && sourceMenuReady && isStandardCapsule && (
                   <SourceMenuPopover
                     theme={settings.theme}
+                    inkMode={inkMode}
                     language={settings.language}
                     palette={palette}
                     accentColor={accentColor}
@@ -1641,45 +1831,56 @@ export const CapsuleView: React.FC<CapsuleViewProps> = ({
         {/* Standalone Floating Wheel Volume HUD Pill (lightweight glass, no extra WebGL2 context) */}
         <AnimatePresence>
           {volumeToast && !isSlideHidden && (
-            <motion.div
-              initial={{ opacity: 0, scale: 0.45 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.45 }}
-              transition={LIQUID_POPOVER_SPRING}
-              style={{
-                transformOrigin: popoverOpensUp ? "bottom center" : "top center",
-                ...(popoverOpensUp
+            <div
+              style={
+                popoverOpensUp
                   ? { bottom: "calc(100% + 8px)" }
-                  : { top: "calc(100% + 8px)" }),
-              }}
+                  : { top: "calc(100% + 8px)" }
+              }
               className={`pointer-events-none absolute z-40 ${toastAlignClass}`}
             >
-              <LiquidGlassSurface
-                theme={settings.theme}
-                dynamicPalette={palette}
-                borderRadius={999}
-                disableRefraction
-                className="flex items-center gap-2 whitespace-nowrap px-3 py-1 text-[11px] lg-text-primary"
+              <motion.div
+                initial={{ opacity: 0, scale: 0.45 }}
+                animate={{ opacity: 1, scale: 1 }}
+                exit={{ opacity: 0, scale: 0.45 }}
+                transition={LIQUID_POPOVER_SPRING}
+                style={{
+                  transformOrigin: `${popoverOpensUp ? "bottom" : "top"} ${toastAlign}`,
+                }}
               >
-                <Volume2 className="h-3 w-3 shrink-0" style={{ color: accentColor }} />
-                <span className="max-w-[72px] truncate lg-text-secondary">{volumeToast.label}</span>
-                <div
-                  className="h-1.5 w-14 overflow-hidden rounded-full"
-                  style={{ backgroundColor: "var(--lg-track-bg)" }}
+                <LiquidGlassSurface
+                  theme={settings.theme}
+                  inkModeOverride={inkMode}
+                  surfaceVariant="popover"
+                  dynamicPalette={palette}
+                  borderRadius={999}
+                  disableRefraction
+                  className="px-2.5 py-1 text-[11px] lg-text-primary"
                 >
-                  <div
-                    className="h-full rounded-full"
-                    style={{
-                      width: `${Math.round(volumeToast.value * 100)}%`,
-                      backgroundColor: accentColor,
-                    }}
-                  />
-                </div>
-                <span className="w-7 text-right tabular-nums lg-text-primary">
-                  {Math.round(volumeToast.value * 100)}%
-                </span>
-              </LiquidGlassSurface>
-            </motion.div>
+                  <div className="flex items-center gap-1.5 whitespace-nowrap">
+                    <Volume2 className="h-3 w-3 shrink-0" style={{ color: accentColor }} />
+                    <span className="max-w-[60px] truncate leading-none lg-text-secondary">
+                      {volumeToast.label}
+                    </span>
+                    <div
+                      className="h-1.5 w-11 shrink-0 overflow-hidden rounded-full"
+                      style={{ backgroundColor: "var(--lg-track-bg)" }}
+                    >
+                      <div
+                        className="h-full rounded-full"
+                        style={{
+                          width: `${Math.round(volumeToast.value * 100)}%`,
+                          backgroundColor: accentColor,
+                        }}
+                      />
+                    </div>
+                    <span className="min-w-[34px] shrink-0 whitespace-nowrap text-right font-medium leading-none tabular-nums lg-text-primary">
+                      {Math.round(volumeToast.value * 100)}%
+                    </span>
+                  </div>
+                </LiquidGlassSurface>
+              </motion.div>
+            </div>
           )}
         </AnimatePresence>
       </div>

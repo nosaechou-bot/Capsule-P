@@ -181,6 +181,22 @@ impl Default for ClickThroughKey {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum BackdropRefreshRate {
+    #[serde(rename = "30hz")]
+    Hz30,
+    #[serde(rename = "60hz")]
+    Hz60,
+    #[serde(rename = "auto")]
+    Auto,
+}
+
+impl Default for BackdropRefreshRate {
+    fn default() -> Self {
+        Self::Hz60
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum AutoDuckAction {
     Duck,
@@ -211,6 +227,10 @@ fn default_language() -> String {
     "zh-TW".to_string()
 }
 
+fn default_true() -> bool {
+    true
+}
+
 pub const CURRENT_SETTINGS_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -222,12 +242,16 @@ pub struct AppSettings {
     pub language: String,
     pub theme: ThemeMode,
     pub display_mode: DisplayMode,
+    #[serde(default)]
+    pub backdrop_refresh_rate: BackdropRefreshRate,
     pub dock_position: DockPosition,
     pub visibility_mode: VisibilityMode,
     pub pop_on_track_change: bool,
     pub expand_on_hover: bool,
     pub pause_sleep_seconds: u32,
     pub click_through_key: ClickThroughKey,
+    #[serde(default = "default_true")]
+    pub game_auto_click_through: bool,
     pub auto_duck_on_call: bool,
     pub auto_duck_action: AutoDuckAction,
     pub auto_duck_level: f32,
@@ -238,6 +262,8 @@ pub struct AppSettings {
     pub eq_per_app_presets: HashMap<String, String>,
     pub fun_zero_ui_waterdrop: bool,
     pub auto_start: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
 }
 
 impl Default for AppSettings {
@@ -247,12 +273,14 @@ impl Default for AppSettings {
             language: default_language(),
             theme: ThemeMode::default(),
             display_mode: DisplayMode::default(),
+            backdrop_refresh_rate: BackdropRefreshRate::default(),
             dock_position: DockPosition::default(),
             visibility_mode: VisibilityMode::default(),
             pop_on_track_change: true,
             expand_on_hover: true,
             pause_sleep_seconds: 15,
             click_through_key: ClickThroughKey::default(),
+            game_auto_click_through: true,
             auto_duck_on_call: false,
             auto_duck_action: AutoDuckAction::default(),
             auto_duck_level: 0.25,
@@ -263,6 +291,7 @@ impl Default for AppSettings {
             eq_per_app_presets: HashMap::new(),
             fun_zero_ui_waterdrop: false,
             auto_start: false,
+            auto_check_updates: true,
         }
     }
 }

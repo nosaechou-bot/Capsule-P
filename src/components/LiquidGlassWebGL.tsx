@@ -1,19 +1,17 @@
 import React, { useEffect, useMemo, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import type { InkMode } from "../types/ipc";
+import type { BackdropRefreshRate, InkMode } from "../types/ipc";
 import type { SpectrumStore } from "../hooks/useCapsuleBackend";
-import { stepOpticalLumaState } from "../utils/capsuleLogic";
+import {
+  computeBackdropPollSchedule,
+  stepOpticalLumaState,
+} from "../utils/capsuleLogic";
 
 // Binary IPC protocol flags (must match src-tauri/src/backdrop_capture.rs)
 const FLAGS_FULL_FRAME = 0;
 const FLAGS_UNCHANGED = 1;
 const FLAGS_HIDDEN = 2;
 const FLAGS_PIXEL_BGRA = 1 << 8;
-
-const MOTION_POLL_MS = 64; // ~15.6 fps during drag/morph/emerge/retract
-const ACTIVE_POLL_MS = 160; // ~6.25 fps while hovered or desktop behind capsule is moving
-const IDLE_POLL_MS = 450; // ~2.2 fps when static to keep idle CPU/DWM near zero
-const IDLE_UNCHANGED_THRESHOLD = 4;
 
 /** Extra transparent optical bleed around capsule so WebGL renders the viscous bezel bridge */
 export const WEBGL_BLEED_X = 28;
@@ -51,19 +49,23 @@ type BackdropSubscriber = (snap: BackdropSnapshot) => void;
 
 /**
  * Shared singleton desktop backdrop capture stream.
- * Uses adaptive self-scheduling polling (~60fps active / ~21fps static) and
+ * Uses adaptive self-scheduling polling (30Hz / 60Hz / Display Max VSync while active,
+ * automatically stepping down to 10Hz when the background is static) and
  * polls `capture_backdrop_frame` ONLY while at least one visible WebGL surface is subscribed.
  * Guarantees 0.00% CPU/GPU usage when capsule is hidden off-screen.
  */
 class BackdropStream {
   private subscribers = new Set<BackdropSubscriber>();
   private timerId: number | null = null;
+  private rafId: number | null = null;
   private inFlight = false;
   private pendingImmediatePoll = false;
   private consecutiveErrors = 0;
-  private unchangedStreak = 0;
   private pendingSpikeCount = 0;
   private motionBoostUntil = 0;
+  private lastChangeAt = 0;
+  private refreshMode: BackdropRefreshRate = "60hz";
+  private displayMaxHz = 60;
   private lastFrameHash = 0;
   private lastFrameW = 0;
   private lastFrameH = 0;
@@ -80,20 +82,42 @@ class BackdropStream {
     hasLiveBackdrop: false,
   };
 
+  private nowMs(): number {
+    return typeof performance !== "undefined" ? performance.now() : Date.now();
+  }
+
   private handleVisibilityChange = () => {
     if (typeof document === "undefined") return;
     if (document.hidden) {
       this.stopTimer();
     } else if (this.subscribers.size > 0) {
       this.consecutiveErrors = 0;
-      this.unchangedStreak = 0;
+      this.lastChangeAt = this.nowMs();
       this.pollNow();
     }
   };
 
+  public setRefreshConfig(mode: BackdropRefreshRate, displayMaxHz?: number) {
+    const nextDisplayHz =
+      typeof displayMaxHz === "number" && Number.isFinite(displayMaxHz)
+        ? Math.max(30, Math.min(360, Math.round(displayMaxHz)))
+        : this.displayMaxHz;
+    const changed = this.refreshMode !== mode || this.displayMaxHz !== nextDisplayHz;
+    this.refreshMode = mode;
+    this.displayMaxHz = nextDisplayHz;
+    if (
+      changed &&
+      this.subscribers.size > 0 &&
+      (typeof document === "undefined" || !document.hidden)
+    ) {
+      this.lastChangeAt = this.nowMs();
+      this.pollNow();
+    }
+  }
+
   public setMotionBoost(durationMs: number) {
     if (durationMs <= 0) return;
-    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const now = this.nowMs();
     this.motionBoostUntil = Math.max(this.motionBoostUntil, now + durationMs);
   }
 
@@ -101,7 +125,7 @@ class BackdropStream {
     if (this.subscribers.size === 0) return;
     if (typeof document !== "undefined" && document.hidden) return;
     this.consecutiveErrors = 0;
-    this.unchangedStreak = 0;
+    this.lastChangeAt = this.nowMs();
     this.stopTimer();
     if (this.inFlight) {
       this.pendingImmediatePoll = true;
@@ -127,7 +151,7 @@ class BackdropStream {
 
     if (this.subscribers.size === 1 && (typeof document === "undefined" || !document.hidden)) {
       this.consecutiveErrors = 0;
-      this.unchangedStreak = 0;
+      this.lastChangeAt = this.nowMs();
       this.pollNow();
     }
 
@@ -164,14 +188,24 @@ class BackdropStream {
       return;
     }
 
-    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
-    const targetInterval =
-      now < this.motionBoostUntil
-        ? MOTION_POLL_MS
-        : this.unchangedStreak >= IDLE_UNCHANGED_THRESHOLD
-          ? IDLE_POLL_MS
-          : ACTIVE_POLL_MS;
-    const delay = Math.max(8, Math.round(targetInterval - elapsedMs));
+    const now = this.nowMs();
+    const schedule = computeBackdropPollSchedule({
+      mode: this.refreshMode,
+      displayMaxHz: this.displayMaxHz,
+      isMotionBoost: now < this.motionBoostUntil,
+      msSinceLastChange: Math.max(0, now - this.lastChangeAt),
+      hasLiveBackdrop: this.snap.hasLiveBackdrop,
+    });
+
+    if (schedule.useRaf && typeof window.requestAnimationFrame === "function") {
+      this.rafId = window.requestAnimationFrame(() => {
+        this.rafId = null;
+        void this.pollOnce();
+      });
+      return;
+    }
+
+    const delay = Math.max(4, Math.round(schedule.intervalMs - elapsedMs));
     this.timerId = window.setTimeout(() => {
       this.timerId = null;
       void this.pollOnce();
@@ -179,9 +213,14 @@ class BackdropStream {
   }
 
   private stopTimer() {
-    if (this.timerId !== null && typeof window !== "undefined") {
+    if (typeof window === "undefined") return;
+    if (this.timerId !== null) {
       window.clearTimeout(this.timerId);
       this.timerId = null;
+    }
+    if (this.rafId !== null) {
+      window.cancelAnimationFrame(this.rafId);
+      this.rafId = null;
     }
   }
 
@@ -212,7 +251,7 @@ class BackdropStream {
     if (typeof document !== "undefined" && document.hidden) return;
 
     this.inFlight = true;
-    const startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const startedAt = this.nowMs();
     try {
       const raw = await invoke<ArrayBuffer | Uint8Array | number[]>("capture_backdrop_frame");
       this.consecutiveErrors = 0;
@@ -244,12 +283,11 @@ class BackdropStream {
       const isBgra = (flags & FLAGS_PIXEL_BGRA) !== 0;
 
       if (frameType === FLAGS_HIDDEN) {
-        this.unchangedStreak = IDLE_UNCHANGED_THRESHOLD;
+        this.lastChangeAt = 0;
         return;
       }
 
       if (frameType === FLAGS_UNCHANGED) {
-        this.unchangedStreak = Math.min(IDLE_UNCHANGED_THRESHOLD + 4, this.unchangedStreak + 1);
         if (this.snap.hasLiveBackdrop && this.updateLumaAndInk(avgLuma, false)) {
           this.notifyAll();
         }
@@ -275,7 +313,6 @@ class BackdropStream {
           height === this.lastFrameH &&
           hash === this.lastFrameHash
         ) {
-          this.unchangedStreak = Math.min(IDLE_UNCHANGED_THRESHOLD + 4, this.unchangedStreak + 1);
           if (this.updateLumaAndInk(avgLuma, false)) {
             this.notifyAll();
           }
@@ -285,7 +322,7 @@ class BackdropStream {
         this.lastFrameW = width;
         this.lastFrameH = height;
         this.lastFrameHash = hash;
-        this.unchangedStreak = 0;
+        this.lastChangeAt = this.nowMs();
         this.snap.width = width;
         this.snap.height = height;
         this.snap.pixels = pixels;
@@ -299,14 +336,20 @@ class BackdropStream {
       this.consecutiveErrors += 1;
     } finally {
       this.inFlight = false;
-      const elapsed =
-        (typeof performance !== "undefined" ? performance.now() : Date.now()) - startedAt;
+      const elapsed = this.nowMs() - startedAt;
       this.scheduleNextPoll(elapsed);
     }
   }
 }
 
 const backdropStream = new BackdropStream();
+
+export function configureBackdropRefreshRate(
+  mode: BackdropRefreshRate,
+  displayMaxHz?: number,
+): void {
+  backdropStream.setRefreshConfig(mode, displayMaxHz);
+}
 
 const VERTEX_SHADER_SRC = `#version 300 es
 const vec2 POS[3] = vec2[3](

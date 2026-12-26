@@ -1,7 +1,13 @@
 import { useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { LiquidGlass } from "../LiquidGlass";
 import { GlassBeadSlider } from "../LiquidGlassSurface";
-import { AppSettings, DisplayMode, ThemeMode } from "../../types/ipc";
+import {
+  AppSettings,
+  BackdropRefreshRate,
+  DisplayMode,
+  ThemeMode,
+} from "../../types/ipc";
 import { useI18n } from "../../i18n";
 import {
   SettingRow,
@@ -31,10 +37,33 @@ export function AppearanceTab({
   const [pauseSleepDraft, setPauseSleepDraft] = useState<number>(
     settings.pauseSleepSeconds
   );
+  const [displayMaxHz, setDisplayMaxHz] = useState<number | null>(null);
 
   useEffect(() => {
     setPauseSleepDraft(settings.pauseSleepSeconds);
   }, [settings.pauseSleepSeconds]);
+
+  useEffect(() => {
+    let active = true;
+    invoke<number>("get_display_max_refresh_rate")
+      .then((hz) => {
+        if (active && Number.isFinite(hz) && hz >= 30) {
+          setDisplayMaxHz(Math.round(hz));
+        }
+      })
+      .catch(() => {
+        // Non-Tauri browser preview: leave null so label renders cleanly without fake Hz
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const refreshRateOptions: { id: BackdropRefreshRate; label: string }[] = [
+    { id: "30hz", label: "30Hz" },
+    { id: "60hz", label: "60Hz" },
+    { id: "auto", label: t.appearance.backdropRefreshAuto(displayMaxHz) },
+  ];
 
   const themeOptions: {
     id: ThemeMode;
@@ -187,6 +216,35 @@ export function AppearanceTab({
             );
           })}
         </div>
+      </SettingsCard>
+
+      <SettingsCard>
+        <SettingRow
+          title={t.appearance.backdropRefreshTitle}
+          description={t.appearance.backdropRefreshDesc}
+        >
+          <div className="flex shrink-0 rounded-lg border border-white/10 bg-black/30 p-0.5">
+            {refreshRateOptions.map((opt) => {
+              const selected = settings.backdropRefreshRate === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() =>
+                    onUpdateSettings({ backdropRefreshRate: opt.id })
+                  }
+                  className={`whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium transition-all ${
+                    selected
+                      ? "bg-sky-500/85 text-white shadow-sm"
+                      : "text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </SettingRow>
       </SettingsCard>
 
       <SettingsCard>

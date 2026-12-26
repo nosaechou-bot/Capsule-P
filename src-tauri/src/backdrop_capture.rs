@@ -1,3 +1,8 @@
+use crate::models::BackdropRefreshRate;
+#[cfg(target_os = "windows")]
+use crate::models::DockPosition;
+#[cfg(target_os = "windows")]
+use crate::settings_store;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -9,12 +14,59 @@ use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
     GetDC, GetDIBits, ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, COLORONCOLOR, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
+    BITMAPINFOHEADER, BI_RGB, COLORONCOLOR, DEVMODEW, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
+    SRCCOPY,
 };
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, IsWindowVisible, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
 };
+
+#[cfg(target_os = "windows")]
+const DISPLAY_DEVICE_ATTACHED_TO_DESKTOP: u32 = 0x0000_0001;
+#[cfg(target_os = "windows")]
+const ENUM_CURRENT_SETTINGS_MODE: u32 = u32::MAX;
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct RawDisplayDeviceW {
+    cb: u32,
+    device_name: [u16; 32],
+    device_string: [u16; 128],
+    state_flags: u32,
+    device_id: [u16; 128],
+    device_key: [u16; 128],
+}
+
+#[cfg(target_os = "windows")]
+impl Default for RawDisplayDeviceW {
+    fn default() -> Self {
+        Self {
+            cb: std::mem::size_of::<Self>() as u32,
+            device_name: [0; 32],
+            device_string: [0; 128],
+            state_flags: 0,
+            device_id: [0; 128],
+            device_key: [0; 128],
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "user32")]
+extern "system" {
+    fn EnumDisplayDevicesW(
+        lp_device: *const u16,
+        i_dev_num: u32,
+        lp_display_device: *mut RawDisplayDeviceW,
+        dw_flags: u32,
+    ) -> i32;
+    fn EnumDisplaySettingsW(
+        lpsz_device_name: *const u16,
+        i_mode_num: u32,
+        lp_dev_mode: *mut DEVMODEW,
+    ) -> i32;
+}
 
 pub const FLAGS_FULL_FRAME: u32 = 0;
 pub const FLAGS_UNCHANGED: u32 = 1;
@@ -23,8 +75,92 @@ pub const FLAGS_HIDDEN: u32 = 2;
 pub const FLAGS_PIXEL_BGRA: u32 = 1 << 8;
 
 const MAX_CAPTURE_WIDTH: i32 = 200;
-const MIN_CAPTURE_INTERVAL_MS: u64 = 45;
 const SCREENSHOT_FREEZE_DELAY_MS: u64 = 1400;
+const DISPLAY_HZ_CACHE_TTL_SECS: u64 = 30;
+
+static CACHED_DISPLAY_MAX_HZ: OnceLock<Mutex<Option<(Instant, u32)>>> = OnceLock::new();
+
+/// Computes the Rust-side minimum capture throttle interval (ms) for the selected refresh mode.
+/// Leaves ~2ms scheduling headroom below the nominal frame period so frontend timers / VSync
+/// never suffer accidental double-period skips, with a 4ms floor (up to ~240Hz throughput).
+pub fn compute_min_capture_interval_ms(rate: BackdropRefreshRate, display_max_hz: u32) -> u64 {
+    match rate {
+        BackdropRefreshRate::Hz30 => 30,
+        BackdropRefreshRate::Hz60 => 14,
+        BackdropRefreshRate::Auto => {
+            let hz = display_max_hz.clamp(30, 360);
+            ((1000 / hz).saturating_sub(2)).max(4) as u64
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn query_display_max_refresh_rate_windows() -> u32 {
+    let mut max_hz: u32 = 0;
+
+    for dev_num in 0..32u32 {
+        let mut dd = RawDisplayDeviceW::default();
+        let ok = unsafe { EnumDisplayDevicesW(std::ptr::null(), dev_num, &mut dd, 0) };
+        if ok == 0 {
+            break;
+        }
+        if (dd.state_flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) == 0 {
+            continue;
+        }
+        let mut dm: DEVMODEW = unsafe { std::mem::zeroed() };
+        dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        let got = unsafe {
+            EnumDisplaySettingsW(dd.device_name.as_ptr(), ENUM_CURRENT_SETTINGS_MODE, &mut dm)
+        };
+        if got != 0 && (30..=360).contains(&dm.dmDisplayFrequency) {
+            max_hz = max_hz.max(dm.dmDisplayFrequency);
+        }
+    }
+
+    if max_hz == 0 {
+        let mut dm: DEVMODEW = unsafe { std::mem::zeroed() };
+        dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        let got =
+            unsafe { EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS_MODE, &mut dm) };
+        if got != 0 && (30..=360).contains(&dm.dmDisplayFrequency) {
+            max_hz = dm.dmDisplayFrequency;
+        }
+    }
+
+    if max_hz == 0 {
+        60
+    } else {
+        max_hz.clamp(30, 360)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn query_display_max_refresh_rate_windows() -> u32 {
+    60
+}
+
+fn get_cached_display_max_refresh_rate(force_refresh: bool) -> u32 {
+    let cell = CACHED_DISPLAY_MAX_HZ.get_or_init(|| Mutex::new(None));
+    if !force_refresh {
+        if let Ok(guard) = cell.lock() {
+            if let Some((checked_at, hz)) = *guard {
+                if checked_at.elapsed() < Duration::from_secs(DISPLAY_HZ_CACHE_TTL_SECS) {
+                    return hz;
+                }
+            }
+        }
+    }
+    let hz = query_display_max_refresh_rate_windows();
+    if let Ok(mut guard) = cell.lock() {
+        *guard = Some((Instant::now(), hz));
+    }
+    hz
+}
+
+#[tauri::command]
+pub fn get_display_max_refresh_rate() -> u32 {
+    get_cached_display_max_refresh_rate(true)
+}
 
 /// Persistent GDI memory DC & compatible bitmap reused across frames until
 /// the capture target dimensions change, eliminating per-frame kernel GDI allocation churn.
@@ -255,14 +391,47 @@ pub fn compute_stride_hash(bgra: &[u8], x: i32, y: i32, w: i32, h: i32) -> u64 {
     hash
 }
 
-/// Single-pass central-core luminance and near-white highlight clip ratio (integer inner loop).
-pub fn compute_central_luma_and_clip_bgra(bgra: &[u8], dst_w: usize, dst_h: usize) -> (f32, f32) {
+/// Computes a dock-anchored vertical sample band (`y_min..y_max`) covering the primary
+/// capsule core (~15..180 logical px from the anchored edge) rather than a percentage of
+/// the full window height. This keeps luminance and adaptive ink identical when the window
+/// resizes between Playback/HUD (260px), Mixer (444px), and SourceMenuPopover (372px/480px).
+pub fn compute_anchored_luma_y_range(
+    dst_w: usize,
+    dst_h: usize,
+    is_bottom_dock: bool,
+) -> (usize, usize) {
+    if dst_h <= 1 {
+        return (0, dst_h);
+    }
+    let edge_pad = ((dst_w * 4) / 100).max(1).min(dst_h / 6);
+    let band_h = ((dst_w * 42) / 100).max(1);
+    if is_bottom_dock {
+        let y_max = dst_h.saturating_sub(edge_pad).max(1);
+        let y_min = y_max
+            .saturating_sub(band_h)
+            .max(edge_pad)
+            .min(y_max.saturating_sub(1));
+        (y_min, y_max)
+    } else {
+        let y_min = edge_pad;
+        let max_bound = dst_h.saturating_sub(edge_pad).max(y_min + 1).min(dst_h);
+        let y_max = (y_min + band_h).min(max_bound).max(y_min + 1).min(dst_h);
+        (y_min, y_max)
+    }
+}
+
+/// Single-pass dock-anchored capsule-core luminance and near-white highlight clip ratio.
+pub fn compute_anchored_luma_and_clip_bgra(
+    bgra: &[u8],
+    dst_w: usize,
+    dst_h: usize,
+    is_bottom_dock: bool,
+) -> (f32, f32) {
     debug_assert_eq!(bgra.len(), dst_w * dst_h * 4);
 
     let x_min = (dst_w * 14) / 100;
     let x_max = (dst_w * 86) / 100;
-    let y_min = (dst_h * 10) / 100;
-    let y_max = (dst_h * 68) / 100;
+    let (y_min, y_max) = compute_anchored_luma_y_range(dst_w, dst_h, is_bottom_dock);
 
     let mut luma_sum: u64 = 0;
     let mut luma_count: u64 = 0;
@@ -294,6 +463,11 @@ pub fn compute_central_luma_and_clip_bgra(bgra: &[u8], dst_w: usize, dst_h: usiz
     } else {
         (0.22, 0.0)
     }
+}
+
+/// Single-pass central-core luminance and near-white highlight clip ratio (top-anchored default).
+pub fn compute_central_luma_and_clip_bgra(bgra: &[u8], dst_w: usize, dst_h: usize) -> (f32, f32) {
+    compute_anchored_luma_and_clip_bgra(bgra, dst_w, dst_h, false)
 }
 
 /// Computes central-core luminance from raw BGRA pixels using integer accumulation (zero float ops in inner loop).
@@ -573,11 +747,15 @@ fn capture_backdrop_frame_sync(
         cache.invalidate();
     }
 
+    let min_interval_ms = compute_min_capture_interval_ms(
+        settings_store::get_backdrop_refresh_rate(app),
+        get_cached_display_max_refresh_rate(false),
+    );
     if !geometry_changed
         && cache.has_valid_frame
         && cache
             .last_capture_at
-            .map(|t| t.elapsed() < Duration::from_millis(MIN_CAPTURE_INTERVAL_MS))
+            .map(|t| t.elapsed() < Duration::from_millis(min_interval_ms))
             .unwrap_or(false)
     {
         return Ok(make_header(
@@ -699,14 +877,21 @@ fn capture_backdrop_frame_sync(
         ));
     }
 
-    let (raw_luma, clip_ratio) =
-        compute_central_luma_and_clip_bgra(&cache.bgra_scratch, dst_w as usize, dst_h as usize);
-    let avg_luma = if raw_luma > 0.78 || clip_ratio > 0.35 {
-        apply_hdr_highlight_rolloff_bgra(&mut cache.bgra_scratch);
-        soft_reinhard_luma(raw_luma)
-    } else {
-        raw_luma
-    };
+    let is_bottom_dock = matches!(
+        settings_store::get_dock_position(app),
+        DockPosition::BottomLeft | DockPosition::BottomRight
+    );
+    let (raw_luma, _clip_ratio) = compute_anchored_luma_and_clip_bgra(
+        &cache.bgra_scratch,
+        dst_w as usize,
+        dst_h as usize,
+        is_bottom_dock,
+    );
+    // Always apply the continuous Reinhard highlight roll-off LUT (identity for 0..=205,
+    // soft shoulder for 206..=255) so switching tabs or opening popovers never crosses a
+    // binary highlight-compression cliff.
+    apply_hdr_highlight_rolloff_bgra(&mut cache.bgra_scratch);
+    let avg_luma = soft_reinhard_luma(raw_luma);
     // Avoid zero-initializing 600KB+ before overwriting: allocate capacity and append header + pixels.
     let mut out = Vec::with_capacity(16 + pixel_byte_len);
     let mut header = [0u8; 16];
@@ -881,5 +1066,86 @@ mod tests {
         assert_eq!(px[1], 180);
         assert!(px[2] < 255 && px[2] > 205, "got {}", px[2]);
         assert_eq!(px[3], 255);
+    }
+
+    #[test]
+    fn min_capture_interval_tracks_refresh_mode_and_display_hz() {
+        assert_eq!(
+            compute_min_capture_interval_ms(BackdropRefreshRate::Hz30, 144),
+            30
+        );
+        assert_eq!(
+            compute_min_capture_interval_ms(BackdropRefreshRate::Hz60, 144),
+            14
+        );
+        assert_eq!(
+            compute_min_capture_interval_ms(BackdropRefreshRate::Auto, 60),
+            14
+        );
+        assert_eq!(
+            compute_min_capture_interval_ms(BackdropRefreshRate::Auto, 120),
+            6
+        );
+        assert_eq!(
+            compute_min_capture_interval_ms(BackdropRefreshRate::Auto, 144),
+            4
+        );
+        assert_eq!(
+            compute_min_capture_interval_ms(BackdropRefreshRate::Auto, 240),
+            4
+        );
+    }
+
+    #[test]
+    fn anchored_luma_is_invariant_across_music_and_mixer_heights() {
+        // Simulate a split desktop: dark top 100 rows (rgb 24), bright white below row 100 (rgb 255)
+        let w = 200usize;
+        let h_music = 134usize; // 388x260
+        let h_mixer = 229usize; // 388x444
+        let make_split_top = |h: usize| {
+            let mut buf = vec![0u8; w * h * 4];
+            for y in 0..h {
+                let v = if y < 100 { 24u8 } else { 255u8 };
+                for x in 0..w {
+                    let i = (y * w + x) * 4;
+                    buf[i] = v;
+                    buf[i + 1] = v;
+                    buf[i + 2] = v;
+                    buf[i + 3] = 255;
+                }
+            }
+            buf
+        };
+
+        let (luma_music_top, clip_music_top) =
+            compute_anchored_luma_and_clip_bgra(&make_split_top(h_music), w, h_music, false);
+        let (luma_mixer_top, clip_mixer_top) =
+            compute_anchored_luma_and_clip_bgra(&make_split_top(h_mixer), w, h_mixer, false);
+        assert!((luma_music_top - luma_mixer_top).abs() < 1e-6);
+        assert!((clip_music_top - clip_mixer_top).abs() < 1e-6);
+
+        // Bottom-docked mirror: dark bottom 100 rows, bright white above
+        let make_split_bottom = |h: usize| {
+            let mut buf = vec![0u8; w * h * 4];
+            for y in 0..h {
+                let from_bottom = h - 1 - y;
+                let v = if from_bottom < 100 { 24u8 } else { 255u8 };
+                for x in 0..w {
+                    let i = (y * w + x) * 4;
+                    buf[i] = v;
+                    buf[i + 1] = v;
+                    buf[i + 2] = v;
+                    buf[i + 3] = 255;
+                }
+            }
+            buf
+        };
+
+        let (luma_music_bot, clip_music_bot) =
+            compute_anchored_luma_and_clip_bgra(&make_split_bottom(h_music), w, h_music, true);
+        let (luma_mixer_bot, clip_mixer_bot) =
+            compute_anchored_luma_and_clip_bgra(&make_split_bottom(h_mixer), w, h_mixer, true);
+        assert!((luma_music_bot - luma_mixer_bot).abs() < 1e-6);
+        assert!((clip_music_bot - clip_mixer_bot).abs() < 1e-6);
     }
 }

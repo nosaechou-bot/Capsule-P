@@ -1,8 +1,13 @@
-import { useState } from "react";
-import { RotateCcw } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { Download, ExternalLink, RefreshCw, RotateCcw } from "lucide-react";
 import { LiquidGlassButton } from "../LiquidGlassSurface";
 import { AppSettings } from "../../types/ipc";
 import { LANGUAGE_OPTIONS, useI18n } from "../../i18n";
+import {
+  checkForGitHubUpdate,
+  type UpdateCheckResult,
+} from "../../utils/updater";
 import {
   SettingRow,
   SettingsCard,
@@ -29,6 +34,52 @@ export function SystemTab({
 }: SystemTabProps) {
   const t = useI18n(settings.language);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateInstalling, setUpdateInstalling] = useState(false);
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const autoCheckedRef = useRef(false);
+
+  const handleCheckUpdate = useCallback(async () => {
+    setUpdateChecking(true);
+    setUpdateError(null);
+    try {
+      const res = await checkForGitHubUpdate(appVersion);
+      setUpdateResult(res);
+    } catch {
+      setUpdateError(t.system.updateCheckFailed);
+    } finally {
+      setUpdateChecking(false);
+    }
+  }, [appVersion, t.system.updateCheckFailed]);
+
+  useEffect(() => {
+    if (!settings.autoCheckUpdates || autoCheckedRef.current) return;
+    autoCheckedRef.current = true;
+    handleCheckUpdate();
+  }, [settings.autoCheckUpdates, handleCheckUpdate]);
+
+  const handleDownloadAndInstall = async () => {
+    if (!updateResult?.downloadUrl || !updateResult.assetName) return;
+    setUpdateInstalling(true);
+    setUpdateError(null);
+    try {
+      await invoke("download_and_install_update", {
+        url: updateResult.downloadUrl,
+        fileName: updateResult.assetName,
+      });
+    } catch {
+      setUpdateError(t.system.updateCheckFailed);
+      setUpdateInstalling(false);
+    }
+  };
+
+  const handleOpenReleasePage = () => {
+    if (!updateResult?.releaseUrl) return;
+    invoke("open_release_page", { url: updateResult.releaseUrl }).catch(() => {
+      window.open(updateResult.releaseUrl, "_blank", "noopener,noreferrer");
+    });
+  };
 
   return (
     <>
@@ -78,6 +129,80 @@ export function SystemTab({
           {autostartMsg && (
             <div className="mt-1 text-xs text-emerald-400">{autostartMsg}</div>
           )}
+        </div>
+
+        <div className="pt-2.5">
+          <SettingRow
+            title={t.system.autoUpdateTitle}
+            description={t.system.autoUpdateDesc}
+          >
+            <ToggleSwitch
+              checked={settings.autoCheckUpdates}
+              onChange={(v) => onUpdateSettings({ autoCheckUpdates: v })}
+              ariaLabel={t.system.autoUpdateTitle}
+            />
+          </SettingRow>
+
+          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 pb-0.5">
+            <div className="text-xs">
+              {updateError ? (
+                <span className="text-rose-400">{updateError}</span>
+              ) : updateResult?.hasUpdate ? (
+                <span className="font-medium text-sky-400">
+                  {t.system.updateAvailable(updateResult.latestVersion)}
+                </span>
+              ) : updateResult ? (
+                <span className="text-emerald-400">{t.system.upToDate}</span>
+              ) : null}
+            </div>
+
+            <div className="flex items-center gap-2">
+              {updateResult?.hasUpdate && updateResult.downloadUrl && (
+                <LiquidGlassButton
+                  variant="pill"
+                  emphasis="primary"
+                  noDropShadow
+                  bezelWidth={10}
+                  refractScale={38}
+                  disabled={updateInstalling}
+                  onClick={handleDownloadAndInstall}
+                  className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  {updateInstalling
+                    ? t.system.downloadingUpdate
+                    : t.system.downloadAndInstall}
+                </LiquidGlassButton>
+              )}
+              {updateResult?.hasUpdate && (
+                <LiquidGlassButton
+                  variant="pill"
+                  noDropShadow
+                  bezelWidth={9}
+                  refractScale={36}
+                  onClick={handleOpenReleasePage}
+                  className="flex items-center gap-1 px-2.5 py-1.5 text-xs text-zinc-200"
+                >
+                  <ExternalLink className="h-3 w-3" />
+                  {t.system.openReleasePage}
+                </LiquidGlassButton>
+              )}
+              <LiquidGlassButton
+                variant="pill"
+                noDropShadow
+                bezelWidth={9}
+                refractScale={36}
+                disabled={updateChecking || updateInstalling}
+                onClick={handleCheckUpdate}
+                className="flex items-center gap-1.5 px-3 py-1.5 text-xs text-zinc-200"
+              >
+                <RefreshCw
+                  className={`h-3 w-3 ${updateChecking ? "animate-spin" : ""}`}
+                />
+                {updateChecking ? t.system.checkingUpdate : t.system.checkUpdate}
+              </LiquidGlassButton>
+            </div>
+          </div>
         </div>
       </SettingsCard>
 

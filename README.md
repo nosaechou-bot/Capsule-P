@@ -36,10 +36,10 @@
 
 ## 下載
 
-前往 [GitHub Releases](https://github.com/nosaechou-bot/Capsule-P/releases/tag/v1.0.0) 下載 `v1.0.0`：
+前往 [GitHub Releases](https://github.com/nosaechou-bot/Capsule-P/releases/tag/v1.0.1) 下載 `v1.0.1`：
 
-- [`Capsule_P_1.0.0_x64-setup.exe`](https://github.com/nosaechou-bot/Capsule-P/releases/download/v1.0.0/Capsule_P_1.0.0_x64-setup.exe) — Windows x64 安裝版（約 2.8 MB）
-- [`capsule-p.exe`](https://github.com/nosaechou-bot/Capsule-P/releases/download/v1.0.0/capsule-p.exe) — Windows x64 免安裝版
+- [`Capsule_P_1.0.1_x64-setup.exe`](https://github.com/nosaechou-bot/Capsule-P/releases/download/v1.0.1/Capsule_P_1.0.1_x64-setup.exe) — Windows x64 安裝版（約 2.8 MB）
+- [`capsule-p.exe`](https://github.com/nosaechou-bot/Capsule-P/releases/download/v1.0.1/capsule-p.exe) — Windows x64 免安裝版
 
 **系統需求**：Windows 10（Build 19041 以上）或 Windows 11 x64（需安裝 WebView2 Runtime）。
 

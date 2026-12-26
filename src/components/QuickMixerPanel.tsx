@@ -331,6 +331,8 @@ export const QuickMixerPanel: React.FC<QuickMixerPanelProps> = React.memo(({
             <AnimatePresence>
               {deviceMenuOpen && (
                 <motion.div
+                  data-capsule-hit-region="true"
+                  data-capsule-hit-kind="device-menu"
                   role="listbox"
                   aria-label={t.capsule.quickMixer.outputDeviceListAria}
                   initial={{ opacity: 0, scale: 0.9, y: 4 }}
@@ -345,17 +347,12 @@ export const QuickMixerPanel: React.FC<QuickMixerPanelProps> = React.memo(({
                 >
                   <LiquidGlassSurface
                     theme={theme}
+                    inkModeOverride={inkMode}
+                    surfaceVariant="popover"
                     dynamicPalette={palette}
                     borderRadius={16}
                     disableRefraction
                     className="w-full p-1.5"
-                    style={{
-                      background:
-                        inkMode === "dark"
-                          ? "rgba(246, 249, 255, 0.92)"
-                          : "rgba(18, 22, 32, 0.92)",
-                      backdropFilter: "blur(18px) saturate(180%)",
-                    }}
                   >
                     <div className="mb-1 flex items-center justify-between px-2 pt-0.5">
                       <span className="text-[9.5px] font-semibold uppercase tracking-[0.06em] lg-text-muted">
