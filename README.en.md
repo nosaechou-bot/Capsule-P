@@ -2,38 +2,32 @@
 
 [繁體中文](./README.md) | English
 
-A lightweight Windows desktop utility that keeps media playback, per-app volume, and everyday audio tools docked at the edge of your screen — so you don't have to Alt-Tab out of work or games just to skip a track or turn down Discord.
-
----
-
-## Why It's Practical
-
-On Windows, everyday audio tasks are scattered across the taskbar, the Volume Mixer, individual media players, and third-party EQ tools. Capsule_P puts the controls you actually reach for in one small edge-docked bar that stays out of the way until you need it, uses almost zero CPU when idle, and ships as a ~2.8 MB installer.
+A lightweight Windows audio and media utility docked at the edge of your screen — playback control, per-app volume, call ducking, and EQ presets in one auto-hiding panel so you never have to Alt-Tab out of work or games.
 
 ---
 
 ## Features
 
 - **Edge-Docked Media Control (SMTC)**
-  Play/pause, seek, skip tracks, and switch between active players (Spotify, browsers, local players, etc.) directly from the screen edge without Alt-Tabbing out of fullscreen work or games.
+  Play/pause, seek, skip tracks, and switch between Spotify, browsers, and local players straight from the screen edge.
 
 - **Multi-Device Per-App Volume Mixer & Scene Presets**
-  Adjust volumes and mute Spotify, Discord, browsers, and games across speakers and headsets from a single panel. Switch balances in one click with scene presets like **Focus**, **Gaming**, and **Late Night**.
+  Control individual app volumes across speakers and headsets from one panel, with one-click presets for **Focus**, **Gaming**, and **Late Night**.
 
 - **Call Auto-Ducking**
-  Automatically lowers or pauses background music when a voice or video call starts, then restores your volume smoothly when the call ends.
+  Automatically lowers or pauses background music when a voice or video call starts, then restores your volume smoothly when it ends.
 
 - **Sleep Timer with Smooth Fade-Out**
-  Set a countdown timer that gradually fades out audio instead of cutting it off abruptly — and safely restores the system master volume on exit.
+  Gradually fades audio out when the countdown ends instead of cutting abruptly, and safely restores the system master volume on exit.
 
 - **Equalizer APO Integration**
-  Manage Equalizer APO presets directly inside Capsule_P, with automatic per-app EQ switching when different audio sources are active.
+  Manage Equalizer APO presets directly inside Capsule_P, with automatic per-app EQ switching as active sources change.
 
 - **Micro-HUD & Minimal Display Modes**
-  Switch between expanded, compact, strip, pulse, and gesture modes when you want minimal distraction. Includes a built-in Micro-HUD for the clock, Pomodoro timer, and quick volume control.
+  Switch between expanded, compact, strip, pulse, and gesture modes, with a built-in clock, Pomodoro timer, and quick volume HUD when you want minimal distraction.
 
-- **Multi-Monitor Edge Auto-Hide & Lightweight Footprint**
-  Properly handles mixed-DPI multi-monitor setups with automatic edge hiding. Near-zero idle CPU usage, ~2.8 MB installer, built with Tauri v2 and Rust.
+- **Multi-Monitor Auto-Hide & Lightweight Footprint**
+  Handles mixed-DPI multi-monitor edge auto-hide cleanly. Built with Tauri v2 and Rust — ~2.8 MB installer with near-zero idle CPU usage.
 
 - **4 Languages**
   `繁體中文` / `简体中文` / `English` / `日本語`
