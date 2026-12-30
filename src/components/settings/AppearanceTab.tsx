@@ -1,7 +1,10 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { LiquidGlass } from "../LiquidGlass";
-import { GlassBeadSlider } from "../LiquidGlassSurface";
+import {
+  GlassBeadSlider,
+  LiquidGlassSegmentedControl,
+} from "../LiquidGlassControls";
 import {
   AppSettings,
   BackdropRefreshRate,
@@ -13,15 +16,13 @@ import {
   SettingRow,
   SettingsCard,
   SettingsSectionHeader,
+  ToggleSwitch,
 } from "./SettingsShared";
 
 const THEME_PREVIEW: Record<ThemeMode, string> = {
-  "liquid-glass":
-    "bg-gradient-to-br from-sky-300/25 via-white/15 to-indigo-400/25 border-white/30",
-  spotify:
-    "bg-gradient-to-br from-zinc-900 via-zinc-950 to-emerald-950/70 border-emerald-500/50",
-  dynamic:
-    "bg-gradient-to-br from-fuchsia-500/35 via-amber-400/25 to-cyan-400/35 border-fuchsia-300/35",
+  "liquid-glass": "bg-[#141416] border-white/[0.12]",
+  spotify: "bg-[#141416] border-white/[0.08]",
+  dynamic: "bg-[#1E1824] border-white/[0.08]",
 };
 
 interface AppearanceTabProps {
@@ -106,22 +107,12 @@ export function AppearanceTab({
       name: t.appearance.modes.expanded.name,
       desc: t.appearance.modes.expanded.desc,
     },
-    {
-      id: "strip",
-      name: t.appearance.modes.strip.name,
-      desc: t.appearance.modes.strip.desc,
-    },
-    {
-      id: "pulse",
-      name: t.appearance.modes.pulse.name,
-      desc: t.appearance.modes.pulse.desc,
-    },
   ];
 
   return (
     <>
       <header>
-        <h1 className="text-lg font-semibold tracking-tight text-white">
+        <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[#FAFBFF]">
           {t.appearance.title}
         </h1>
       </header>
@@ -137,20 +128,21 @@ export function AppearanceTab({
               <button
                 key={item.id}
                 type="button"
+                aria-pressed={selected}
                 onClick={() => onUpdateSettings({ theme: item.id })}
-                className={`group flex flex-col rounded-xl border p-3 text-left transition-all ${
+                className={`group flex flex-col rounded-[12px] border p-3 text-left transition-all ${
                   selected
-                    ? "border-sky-400/70 bg-sky-400/10 ring-1 ring-sky-400/30"
-                    : "border-white/10 bg-white/[0.025] hover:border-white/20 hover:bg-white/[0.05]"
+                    ? "border-[#0A84FF]/80 bg-[#0A84FF]/[0.12] ring-1 ring-[#0A84FF]/35"
+                    : "border-white/[0.08] bg-white/[0.025] hover:border-white/[0.15] hover:bg-white/[0.05]"
                 }`}
               >
                 <div
-                  className={`relative mb-2.5 flex h-11 w-full items-center justify-center overflow-hidden rounded-lg border ${item.previewClass}`}
+                  className={`relative mb-2.5 flex h-11 w-full items-center justify-center overflow-hidden rounded-[8px] border ${item.previewClass}`}
                 >
                   {item.id === "liquid-glass" ? (
                     <>
-                      <div className="pointer-events-none absolute -left-2 top-0 h-9 w-9 rounded-full bg-sky-400/55 blur-md" />
-                      <div className="pointer-events-none absolute bottom-0 right-1 h-9 w-9 rounded-full bg-fuchsia-400/50 blur-md" />
+                      <div className="pointer-events-none absolute -left-2 top-0 h-8 w-8 rounded-full bg-[#0A84FF]/45 blur-md" />
+                      <div className="pointer-events-none absolute bottom-0 right-1 h-8 w-8 rounded-full bg-white/25 blur-md" />
                       <LiquidGlass
                         borderRadius={999}
                         bezelWidth={10}
@@ -159,14 +151,19 @@ export function AppearanceTab({
                         className="h-5 w-16 rounded-full"
                       />
                     </>
+                  ) : item.id === "spotify" ? (
+                    <div className="flex items-center gap-2">
+                      <span className="h-2.5 w-2.5 rounded-full bg-[#1DB954]" />
+                      <span className="h-2 w-10 rounded-full bg-white/[0.16]" />
+                    </div>
                   ) : (
-                    <div className="h-3.5 w-14 rounded-full bg-white/25 backdrop-blur-sm" />
+                    <div className="h-2.5 w-12 rounded-full bg-white/[0.18]" />
                   )}
                 </div>
-                <div className="text-xs font-semibold text-white">
+                <div className="text-xs font-semibold text-[#FAFBFF]">
                   {item.name}
                 </div>
-                <div className="mt-0.5 text-[11px] leading-snug text-zinc-400">
+                <div className="mt-0.5 text-[11px] leading-snug text-[#98989D]">
                   {item.desc}
                 </div>
               </button>
@@ -181,7 +178,7 @@ export function AppearanceTab({
             {t.appearance.modeSection}
           </SettingsSectionHeader>
           {settings.funZeroUiWaterdrop && (
-            <span className="rounded-full border border-sky-400/35 bg-sky-400/15 px-2 py-0.5 text-[10px] text-sky-300">
+            <span className="rounded-full border border-[#0A84FF]/35 bg-[#0A84FF]/15 px-2 py-0.5 text-[10px] font-medium text-[#78BDFF]">
               {t.appearance.waterdropActiveBadge}
             </span>
           )}
@@ -194,22 +191,23 @@ export function AppearanceTab({
               <button
                 key={mode.id}
                 type="button"
+                aria-pressed={selected}
                 onClick={() =>
                   onUpdateSettings({
                     displayMode: mode.id,
                     funZeroUiWaterdrop: false,
                   })
                 }
-                className={`rounded-xl border px-3.5 py-2.5 text-left transition-all ${
+                className={`rounded-[12px] border px-3.5 py-2.5 text-left transition-all ${
                   selected
-                    ? "border-sky-400/70 bg-sky-400/12"
-                    : "border-white/10 bg-white/[0.025] hover:border-white/20 hover:bg-white/[0.05]"
+                    ? "border-[#0A84FF]/80 bg-[#0A84FF]/[0.12] ring-1 ring-[#0A84FF]/30"
+                    : "border-white/[0.08] bg-white/[0.025] hover:border-white/[0.15] hover:bg-white/[0.05]"
                 }`}
               >
-                <div className="text-xs font-semibold text-white">
+                <div className="text-xs font-semibold text-[#FAFBFF]">
                   {mode.name}
                 </div>
-                <div className="mt-0.5 text-[11px] text-zinc-400">
+                <div className="mt-0.5 text-[11px] text-[#98989D]">
                   {mode.desc}
                 </div>
               </button>
@@ -218,32 +216,28 @@ export function AppearanceTab({
         </div>
       </SettingsCard>
 
-      <SettingsCard>
+      <SettingsCard divided>
         <SettingRow
           title={t.appearance.backdropRefreshTitle}
           description={t.appearance.backdropRefreshDesc}
         >
-          <div className="flex shrink-0 rounded-lg border border-white/10 bg-black/30 p-0.5">
-            {refreshRateOptions.map((opt) => {
-              const selected = settings.backdropRefreshRate === opt.id;
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() =>
-                    onUpdateSettings({ backdropRefreshRate: opt.id })
-                  }
-                  className={`whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium transition-all ${
-                    selected
-                      ? "bg-sky-500/85 text-white shadow-sm"
-                      : "text-zinc-400 hover:text-zinc-200"
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              );
-            })}
-          </div>
+          <LiquidGlassSegmentedControl
+            options={refreshRateOptions}
+            value={settings.backdropRefreshRate}
+            onChange={(next) => onUpdateSettings({ backdropRefreshRate: next })}
+            className="shrink-0"
+          />
+        </SettingRow>
+
+        <SettingRow
+          title={t.appearance.allowScreenCaptureTitle}
+          description={t.appearance.allowScreenCaptureDesc}
+        >
+          <ToggleSwitch
+            checked={settings.allowScreenCapture}
+            onChange={(v) => onUpdateSettings({ allowScreenCapture: v })}
+            ariaLabel={t.appearance.allowScreenCaptureTitle}
+          />
         </SettingRow>
       </SettingsCard>
 
@@ -252,21 +246,21 @@ export function AppearanceTab({
           title={t.appearance.pauseSleepTitle}
           description={t.appearance.pauseSleepDesc}
         >
-          <span className="rounded-md bg-white/[0.08] px-2 py-0.5 font-mono text-xs tabular-nums text-sky-300">
+          <span className="rounded-md bg-white/[0.07] px-2 py-0.5 font-mono text-xs tabular-nums text-[#78BDFF]">
             {pauseSleepDraft === 0
               ? t.appearance.pauseSleepDisabled
               : t.common.secondsUnit(pauseSleepDraft)}
           </span>
         </SettingRow>
         <div className="mt-2 flex items-center gap-3">
-          <span className="text-[11px] tabular-nums text-zinc-500">0s</span>
+          <span className="text-[11px] tabular-nums text-[#98989D]">0s</span>
           <GlassBeadSlider
             min={0}
             max={120}
             step={5}
             size="lg"
             value={pauseSleepDraft}
-            accentColor="rgba(56, 189, 248, 0.92)"
+            accentColor="#0A84FF"
             onChange={(val) => setPauseSleepDraft(Math.round(val))}
             onCommit={(val) =>
               onUpdateSettings({ pauseSleepSeconds: Math.round(val) })
@@ -274,7 +268,7 @@ export function AppearanceTab({
             ariaLabel={t.appearance.pauseSleepAria}
             className="flex-1"
           />
-          <span className="text-[11px] tabular-nums text-zinc-500">120s</span>
+          <span className="text-[11px] tabular-nums text-[#98989D]">120s</span>
         </div>
       </SettingsCard>
     </>

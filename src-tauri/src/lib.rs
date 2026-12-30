@@ -1,11 +1,14 @@
 pub mod audio_mixer;
 pub mod backdrop_capture;
 pub mod com_guard;
+pub mod drop_target;
 pub mod eq_apo;
 pub mod fs_util;
+pub mod mag_capture;
 pub mod models;
 pub mod settings_store;
 pub mod smtc;
+pub mod sys_monitor;
 pub mod updater;
 pub mod visualizer;
 pub mod window_mgr;
@@ -14,13 +17,43 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, RunEvent, WindowEvent};
 
-fn show_settings(app: &tauri::AppHandle) {
-    if let Some(window) = app.get_webview_window("settings") {
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
-        audio_mixer::notify_mixer_monitor();
+const TRAY_ID: &str = "capsule-p-tray";
+
+pub fn tray_labels_for_language(language: &str) -> (&'static str, &'static str, &'static str) {
+    match language {
+        "zh-CN" => ("打开设置", "显示／隐藏胶囊", "退出 Capsule_P"),
+        "en" => ("Open Settings", "Show / Hide Capsule", "Quit Capsule_P"),
+        "ja" => ("設定を開く", "カプセルを表示／非表示", "Capsule_P を終了"),
+        _ => ("開啟設定", "顯示／隱藏膠囊", "結束 Capsule_P"),
     }
+}
+
+fn build_tray_menu(
+    app: &tauri::AppHandle,
+    language: &str,
+) -> tauri::Result<Menu<tauri::Wry>> {
+    let (open_lbl, toggle_lbl, quit_lbl) = tray_labels_for_language(language);
+    let open_settings_item = MenuItem::with_id(app, "open_settings", open_lbl, true, None::<&str>)?;
+    let toggle_capsule_item =
+        MenuItem::with_id(app, "toggle_capsule", toggle_lbl, true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", quit_lbl, true, None::<&str>)?;
+    Menu::with_items(
+        app,
+        &[&open_settings_item, &toggle_capsule_item, &quit_item],
+    )
+}
+
+pub fn update_tray_menu_language(app: &tauri::AppHandle, language: &str) {
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        if let Ok(menu) = build_tray_menu(app, language) {
+            let _ = tray.set_menu(Some(menu));
+        }
+    }
+}
+
+fn show_settings(app: &tauri::AppHandle) {
+    let _ = window_mgr::ensure_and_show_settings_window(app);
+    audio_mixer::notify_mixer_monitor();
 }
 
 fn toggle_capsule_from_tray(app: &tauri::AppHandle) {
@@ -30,8 +63,53 @@ fn toggle_capsule_from_tray(app: &tauri::AppHandle) {
     });
 }
 
+#[cfg(target_os = "windows")]
+struct SingleInstanceGuard(windows::Win32::Foundation::HANDLE);
+
+#[cfg(target_os = "windows")]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Acquires a per-user Windows named mutex so duplicate launches exit cleanly
+/// instead of stacking overlapping capsules or competing for WASAPI/settings.
+#[cfg(target_os = "windows")]
+fn acquire_single_instance_guard() -> Option<SingleInstanceGuard> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+
+    let name: Vec<u16> = "Local\\Capsule_P_SingleInstance_v1"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let Ok(handle) = CreateMutexW(None, false, PCWSTR::from_raw(name.as_ptr())) else {
+            return Some(SingleInstanceGuard(windows::Win32::Foundation::HANDLE::default()));
+        };
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(handle);
+            return None;
+        }
+        Some(SingleInstanceGuard(handle))
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "windows")]
+    let _single_instance = match acquire_single_instance_guard() {
+        Some(guard) => guard,
+        None => return,
+    };
+
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
@@ -40,6 +118,7 @@ pub fn run() {
         .manage(settings_store::SettingsState::load_or_default())
         .manage(window_mgr::WindowMgrState::default())
         .manage(backdrop_capture::BackdropCaptureState::default())
+        .manage(drop_target::DropTargetState::default())
         .setup(|app| {
             let handle = app.handle().clone();
 
@@ -47,25 +126,10 @@ pub fn run() {
             let current_settings = settings_store::get_current_settings(&handle);
             let _ = settings_store::apply_autostart(&handle, current_settings.auto_start);
 
-            // Build Windows System Tray
-            let open_settings_item =
-                MenuItem::with_id(app, "open_settings", "開啟設定", true, None::<&str>)?;
-            let toggle_capsule_item = MenuItem::with_id(
-                app,
-                "toggle_capsule",
-                "顯示／隱藏膠囊",
-                true,
-                None::<&str>,
-            )?;
-            let quit_item =
-                MenuItem::with_id(app, "quit", "結束 Capsule_P", true, None::<&str>)?;
+            // Build localized Windows System Tray
+            let menu = build_tray_menu(&handle, &current_settings.language)?;
 
-            let menu = Menu::with_items(
-                app,
-                &[&open_settings_item, &toggle_capsule_item, &quit_item],
-            )?;
-
-            let mut tray_builder = TrayIconBuilder::with_id("capsule-p-tray")
+            let mut tray_builder = TrayIconBuilder::with_id(TRAY_ID)
                 .tooltip("Capsule_P")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
@@ -88,11 +152,9 @@ pub fn run() {
                     {
                         let app = tray.app_handle();
                         if let Some(win) = app.get_webview_window("settings") {
-                            if win.is_visible().unwrap_or(false) {
-                                let _ = win.hide();
-                            } else {
-                                show_settings(app);
-                            }
+                            let _ = win.close();
+                        } else {
+                            show_settings(app);
                         }
                     }
                 });
@@ -105,6 +167,7 @@ pub fn run() {
             // Start background monitors & watchers
             backdrop_capture::init_capsule_capture_affinity(&handle);
             window_mgr::init_capsule_window_styles(&handle);
+            drop_target::install_capsule_drop_target(&handle);
             smtc::start_smtc_watcher(handle.clone());
             visualizer::start_visualizer_loop(handle.clone());
             audio_mixer::start_call_duck_monitor(handle.clone());
@@ -113,18 +176,15 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if window.label() == "settings" {
-                if let WindowEvent::CloseRequested { api, .. } = event {
-                    api.prevent_close();
-                    let _ = window.hide();
-                }
-            } else if window.label() == "capsule" {
+            if window.label() == "capsule" {
                 if let WindowEvent::ScaleFactorChanged { .. } = event {
                     let app_handle = window.app_handle();
                     let settings = settings_store::get_current_settings(app_handle);
                     let _ = window_mgr::reposition_capsule_from_settings(app_handle, &settings);
                 }
             }
+            // Note: "settings" window is lazily created on demand and allowed to close/destroy
+            // cleanly so its WebView2 process & ~60-120MB RAM are reclaimed when unused.
         })
         .invoke_handler(tauri::generate_handler![
             // SMTC
@@ -140,6 +200,8 @@ pub fn run() {
             audio_mixer::set_session_mute,
             audio_mixer::get_master_volume,
             audio_mixer::set_master_volume,
+            audio_mixer::get_master_mute,
+            audio_mixer::set_master_mute,
             audio_mixer::get_audio_devices,
             audio_mixer::set_default_audio_device,
             audio_mixer::get_mixer_presets,
@@ -178,6 +240,13 @@ pub fn run() {
             updater::download_and_install_update,
             updater::open_release_page,
             window_mgr::trigger_track_change_pop,
+            // System Hardware Monitor
+            sys_monitor::get_system_metrics,
+            // Native Drop Shelf OLE target, drag-out source & opener
+            drop_target::ensure_drop_shelf_ready,
+            drop_target::set_internal_shelf_drag,
+            drop_target::start_shelf_native_drag,
+            drop_target::open_shelf_item,
             // Settings Store & Safe External Links
             settings_store::get_settings,
             settings_store::update_settings,
@@ -189,8 +258,9 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Capsule_P");
 
-    app.run(|_app_handle, event| {
+    app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
+            drop_target::revoke_capsule_drop_targets(app_handle);
             audio_mixer::restore_sleep_timer_on_exit();
             audio_mixer::restore_ducked_volumes_on_exit();
         }

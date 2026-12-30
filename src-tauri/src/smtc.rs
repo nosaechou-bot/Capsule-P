@@ -1,4 +1,5 @@
 use std::sync::{OnceLock, RwLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::models::MediaState;
 
@@ -13,6 +14,8 @@ use std::time::Duration;
 use base64::Engine as _;
 #[cfg(target_os = "windows")]
 use tauri::Emitter;
+#[cfg(target_os = "windows")]
+use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
 #[cfg(target_os = "windows")]
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
@@ -32,8 +35,10 @@ const EVENT_MEDIA_STATE_CHANGED: &str = "media:state-changed";
 const EVENT_MEDIA_TIMELINE_CHANGED: &str = "media:timeline-changed";
 #[cfg(target_os = "windows")]
 const MAX_THUMBNAIL_BYTES: usize = 10 * 1024 * 1024;
-#[cfg(target_os = "windows")]
 const TICKS_PER_SEC: f64 = 10_000_000.0;
+/// Exact 100ns tick offset between Windows FILETIME epoch (1601-01-01) and Unix epoch (1970-01-01).
+const WIN_TO_UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
+const MAX_REASONABLE_EXTRAPOLATION_SECS: f64 = 86_400.0;
 
 static MEDIA_STATE: OnceLock<RwLock<MediaState>> = OnceLock::new();
 #[cfg(target_os = "windows")]
@@ -46,6 +51,212 @@ static WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
 static STATE_INITIALIZED: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "windows")]
 static SMTC_WAKE: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
+static TIMELINE_ANCHOR: OnceLock<std::sync::Mutex<TimelineAnchor>> = OnceLock::new();
+
+/// Local monotonic anchor that bridges browser SMTC quirks:
+/// - Chrome/Edge/Firefox report `Position` as a static snapshot with `LastUpdatedTime`
+///   and do not emit per-second timeline ticks during playback.
+/// - Some web players omit `LastUpdatedTime` (`== 0`) or fail to update `Position` on pause.
+/// - Seeking from Capsule_P pins the anchor immediately until the browser acknowledges.
+#[derive(Debug, Clone)]
+struct TimelineAnchor {
+    track_key: String,
+    last_raw_pos: f64,
+    last_raw_updated_ticks: i64,
+    anchor_pos: f64,
+    anchor_instant: Instant,
+    was_playing: bool,
+    pending_seek_until: Option<Instant>,
+}
+
+impl Default for TimelineAnchor {
+    fn default() -> Self {
+        Self {
+            track_key: String::new(),
+            last_raw_pos: 0.0,
+            last_raw_updated_ticks: 0,
+            anchor_pos: 0.0,
+            anchor_instant: Instant::now(),
+            was_playing: false,
+            pending_seek_until: None,
+        }
+    }
+}
+
+fn timeline_anchor_lock() -> &'static std::sync::Mutex<TimelineAnchor> {
+    TIMELINE_ANCHOR.get_or_init(|| std::sync::Mutex::new(TimelineAnchor::default()))
+}
+
+pub(crate) fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub(crate) fn now_winrt_universal_ticks() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| {
+            let secs_ticks = (d.as_secs() as i64).saturating_mul(10_000_000);
+            let subsec_ticks = (d.subsec_nanos() / 100) as i64;
+            WIN_TO_UNIX_EPOCH_TICKS
+                .saturating_add(secs_ticks)
+                .saturating_add(subsec_ticks)
+        })
+        .unwrap_or(WIN_TO_UNIX_EPOCH_TICKS)
+}
+
+pub(crate) fn sanitize_playback_rate(raw: Option<f64>) -> f64 {
+    match raw {
+        Some(r) if r.is_finite() && r >= 0.25 && r <= 4.0 => r,
+        _ => 1.0,
+    }
+}
+
+/// Extrapolates real playback position from a Windows SMTC timeline snapshot.
+/// Uses `LastUpdatedTime` + `PlaybackRate` when valid (standard Chromium/Edge/Firefox path),
+/// and falls back gracefully to a local monotonic anchor when a web player omits timestamps
+/// or freezes `Position` on pause.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_live_position(
+    track_key: &str,
+    raw_rel_pos: f64,
+    duration_secs: f64,
+    last_updated_ticks: i64,
+    now_ticks: i64,
+    is_playing: bool,
+    playback_rate: f64,
+    now_instant: Instant,
+    anchor: &mut TimelineAnchor,
+) -> f64 {
+    let rate = sanitize_playback_rate(Some(playback_rate));
+    let dur = duration_secs.max(0.0);
+    let clamp_pos = |p: f64| -> f64 {
+        let non_neg = p.max(0.0);
+        if dur > 0.0 {
+            non_neg.min(dur)
+        } else {
+            non_neg
+        }
+    };
+
+    let track_changed = anchor.track_key != track_key;
+    let raw_pos_changed = (raw_rel_pos - anchor.last_raw_pos).abs() > 0.05;
+    let raw_ts_changed = last_updated_ticks != anchor.last_raw_updated_ticks;
+    let pending_seek_active = anchor
+        .pending_seek_until
+        .is_some_and(|until| now_instant < until);
+
+    if track_changed {
+        anchor.track_key = track_key.to_string();
+        anchor.last_raw_pos = raw_rel_pos;
+        anchor.last_raw_updated_ticks = last_updated_ticks;
+        anchor.pending_seek_until = None;
+        anchor.was_playing = is_playing;
+
+        let initial = if is_playing && last_updated_ticks > 0 {
+            let elapsed = ((now_ticks - last_updated_ticks) as f64 / TICKS_PER_SEC).max(0.0);
+            if elapsed <= MAX_REASONABLE_EXTRAPOLATION_SECS {
+                clamp_pos(raw_rel_pos + elapsed * rate)
+            } else {
+                clamp_pos(raw_rel_pos)
+            }
+        } else {
+            clamp_pos(raw_rel_pos)
+        };
+        anchor.anchor_pos = initial;
+        anchor.anchor_instant = now_instant;
+        return initial;
+    }
+
+    // If the user just dragged the Capsule_P seek bar, keep optimistic position briefly
+    // until the browser reports an updated snapshot or the short window expires.
+    if pending_seek_active && !raw_pos_changed && !raw_ts_changed {
+        let elapsed = if is_playing {
+            now_instant
+                .saturating_duration_since(anchor.anchor_instant)
+                .as_secs_f64()
+        } else {
+            0.0
+        };
+        let pos = clamp_pos(anchor.anchor_pos + elapsed * rate);
+        anchor.was_playing = is_playing;
+        return pos;
+    }
+    if raw_pos_changed || raw_ts_changed {
+        anchor.pending_seek_until = None;
+    }
+
+    // Standard WinRT SMTC path: `LastUpdatedTime` is present and valid.
+    // Browsers update `(Position, LastUpdatedTime)` on play/pause/seek/rate-change and stay silent while playing.
+    let has_valid_winrt_ts = last_updated_ticks > 0 && {
+        let elapsed = (now_ticks - last_updated_ticks) as f64 / TICKS_PER_SEC;
+        (-5.0..=MAX_REASONABLE_EXTRAPOLATION_SECS).contains(&elapsed)
+    };
+
+    let resolved = if is_playing {
+        if has_valid_winrt_ts && (raw_rel_pos > 0.0 || dur > 0.0) {
+            let elapsed = ((now_ticks - last_updated_ticks) as f64 / TICKS_PER_SEC).max(0.0);
+            let extrapolated = clamp_pos(raw_rel_pos + elapsed * rate);
+            anchor.anchor_pos = extrapolated;
+            anchor.anchor_instant = now_instant;
+            extrapolated
+        } else if raw_pos_changed || raw_ts_changed || !anchor.was_playing {
+            let base = if raw_pos_changed {
+                clamp_pos(raw_rel_pos)
+            } else {
+                clamp_pos(anchor.anchor_pos.max(raw_rel_pos))
+            };
+            anchor.anchor_pos = base;
+            anchor.anchor_instant = now_instant;
+            base
+        } else {
+            let elapsed = now_instant
+                .saturating_duration_since(anchor.anchor_instant)
+                .as_secs_f64();
+            clamp_pos(anchor.anchor_pos + elapsed * rate)
+        }
+    } else {
+        // Paused: if the browser updated the snapshot on pause, trust it;
+        // if the browser paused without refreshing Position, freeze at our last live position
+        // instead of snapping backward to 0:00.
+        let frozen = if raw_pos_changed || raw_ts_changed || !anchor.was_playing {
+            clamp_pos(raw_rel_pos)
+        } else {
+            let elapsed = now_instant
+                .saturating_duration_since(anchor.anchor_instant)
+                .as_secs_f64();
+            clamp_pos(anchor.anchor_pos + elapsed * rate)
+        };
+        anchor.anchor_pos = frozen;
+        anchor.anchor_instant = now_instant;
+        frozen
+    };
+
+    anchor.last_raw_pos = raw_rel_pos;
+    anchor.last_raw_updated_ticks = last_updated_ticks;
+    anchor.was_playing = is_playing;
+    resolved
+}
+
+fn extrapolate_cached_media_state(mut state: MediaState) -> MediaState {
+    if state.is_playing && state.timeline_updated_at_ms > 0 {
+        let now_ms = now_unix_ms();
+        let elapsed_secs = ((now_ms - state.timeline_updated_at_ms) as f64 / 1000.0).max(0.0);
+        if elapsed_secs <= MAX_REASONABLE_EXTRAPOLATION_SECS {
+            let rate = sanitize_playback_rate(Some(state.playback_rate));
+            let next = state.position_secs + elapsed_secs * rate;
+            state.position_secs = if state.duration_secs > 0.0 {
+                next.clamp(0.0, state.duration_secs)
+            } else {
+                next.max(0.0)
+            };
+            state.timeline_updated_at_ms = now_ms;
+        }
+    }
+    state
+}
 
 #[cfg(target_os = "windows")]
 fn smtc_wake_signal() -> &'static (Mutex<u64>, Condvar) {
@@ -135,6 +346,12 @@ fn friendly_source_name(app_id: &str) -> String {
     }
     if lower.contains("opera") {
         return "Opera".to_string();
+    }
+    if lower.contains("arc") {
+        return "Arc".to_string();
+    }
+    if lower.contains("vivaldi") {
+        return "Vivaldi".to_string();
     }
     if lower.contains("vlc") {
         return "VLC".to_string();
@@ -326,20 +543,90 @@ fn resolve_target_session(
         .map(|first| (first, all_sessions)))
 }
 
+#[cfg(target_os = "windows")]
+struct SubscribedSession {
+    app_id: String,
+    session: GlobalSystemMediaTransportControlsSession,
+    media_token: Option<EventRegistrationToken>,
+    playback_token: Option<EventRegistrationToken>,
+    timeline_token: Option<EventRegistrationToken>,
+}
+
+#[cfg(target_os = "windows")]
+impl SubscribedSession {
+    fn unsubscribe(self) {
+        if let Some(tok) = self.media_token {
+            let _ = self.session.RemoveMediaPropertiesChanged(tok);
+        }
+        if let Some(tok) = self.playback_token {
+            let _ = self.session.RemovePlaybackInfoChanged(tok);
+        }
+        if let Some(tok) = self.timeline_token {
+            let _ = self.session.RemoveTimelinePropertiesChanged(tok);
+        }
+    }
+
+    fn subscribe(app_id: String, session: GlobalSystemMediaTransportControlsSession) -> Self {
+        let media_token = session
+            .MediaPropertiesChanged(&TypedEventHandler::new(|_, _| {
+                notify_smtc_wakeup();
+                Ok(())
+            }))
+            .ok();
+        let playback_token = session
+            .PlaybackInfoChanged(&TypedEventHandler::new(|_, _| {
+                notify_smtc_wakeup();
+                Ok(())
+            }))
+            .ok();
+        let timeline_token = session
+            .TimelinePropertiesChanged(&TypedEventHandler::new(|_, _| {
+                notify_smtc_wakeup();
+                Ok(())
+            }))
+            .ok();
+        Self {
+            app_id,
+            session,
+            media_token,
+            playback_token,
+            timeline_token,
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn subscribe_manager_events(manager: &GlobalSystemMediaTransportControlsSessionManager) {
+    let _ = manager.SessionsChanged(&TypedEventHandler::new(|_, _| {
+        notify_smtc_wakeup();
+        Ok(())
+    }));
+    let _ = manager.CurrentSessionChanged(&TypedEventHandler::new(|_, _| {
+        notify_smtc_wakeup();
+        Ok(())
+    }));
+}
+
 /// Fetches media state using an existing WinRT `SessionManager`.
-/// When `prev_thumb_key` matches the current track's key, skips cloning the
-/// 100KB–500KB base64 thumbnail string and returns `(state, thumb_key, false)`.
-/// Propagates COM/WinRT errors so the watcher can recreate the `SessionManager`.
+/// Extrapolates real-time playback position using `LastUpdatedTime` + `PlaybackRate`
+/// so browser audio progress bars stay accurate even when Chromium/Firefox do not
+/// emit per-second timeline ticks.
 #[cfg(target_os = "windows")]
 fn fetch_media_state_with_manager(
     manager: &GlobalSystemMediaTransportControlsSessionManager,
     prev_thumb_key: Option<&str>,
-) -> windows::core::Result<(MediaState, String, bool)> {
+) -> windows::core::Result<(
+    MediaState,
+    String,
+    bool,
+    Option<GlobalSystemMediaTransportControlsSession>,
+)> {
     let Some((active_session, all_sessions)) = resolve_target_session(manager)? else {
         return Ok((
             MediaState::default(),
             String::new(),
             prev_thumb_key.is_some_and(|k| !k.is_empty()),
+            None,
         ));
     };
 
@@ -392,35 +679,84 @@ fn fetch_media_state_with_manager(
         Err(_) => (String::new(), String::new(), String::new(), None),
     };
 
-    let is_playing = active_session
-        .GetPlaybackInfo()
-        .and_then(|info| info.PlaybackStatus())
-        .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
-        .unwrap_or(false);
-
-    let (position_secs, duration_secs) = match active_session.GetTimelineProperties() {
-        Ok(timeline) => {
-            let start = timeline
-                .StartTime()
-                .map(|t| t.Duration as f64 / TICKS_PER_SEC)
-                .unwrap_or(0.0);
-            let end = timeline
-                .EndTime()
-                .map(|t| t.Duration as f64 / TICKS_PER_SEC)
-                .unwrap_or(0.0);
-            let pos = timeline
-                .Position()
-                .map(|t| t.Duration as f64 / TICKS_PER_SEC)
-                .unwrap_or(0.0);
-            let dur = (end - start).max(0.0);
-            let rel_pos = (pos - start).max(0.0);
-            let clamped_pos = if dur > 0.0 { rel_pos.min(dur) } else { rel_pos };
-            (clamped_pos, dur)
+    let (is_playing, playback_rate, controls_allow_seek) = match active_session.GetPlaybackInfo() {
+        Ok(info) => {
+            let playing = info
+                .PlaybackStatus()
+                .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+                .unwrap_or(false);
+            let rate = sanitize_playback_rate(
+                info.PlaybackRate()
+                    .ok()
+                    .and_then(|r| r.Value().ok()),
+            );
+            let seekable = info
+                .Controls()
+                .and_then(|c| c.IsPlaybackPositionEnabled())
+                .unwrap_or(true);
+            (playing, rate, seekable)
         }
-        Err(_) => (0.0, 0.0),
+        Err(_) => (false, 1.0, true),
     };
 
     let cache_key = format!("{active_app_id}|{title}|{artist}|{album}");
+
+    let (raw_rel_pos, duration_secs, last_updated_ticks, has_seek_range) =
+        match active_session.GetTimelineProperties() {
+            Ok(timeline) => {
+                let start = timeline
+                    .StartTime()
+                    .map(|t| t.Duration as f64 / TICKS_PER_SEC)
+                    .unwrap_or(0.0);
+                let end = timeline
+                    .EndTime()
+                    .map(|t| t.Duration as f64 / TICKS_PER_SEC)
+                    .unwrap_or(0.0);
+                let pos = timeline
+                    .Position()
+                    .map(|t| t.Duration as f64 / TICKS_PER_SEC)
+                    .unwrap_or(0.0);
+                let min_seek = timeline
+                    .MinSeekTime()
+                    .map(|t| t.Duration as f64 / TICKS_PER_SEC)
+                    .unwrap_or(start);
+                let max_seek = timeline
+                    .MaxSeekTime()
+                    .map(|t| t.Duration as f64 / TICKS_PER_SEC)
+                    .unwrap_or(end);
+                let last_updated = timeline
+                    .LastUpdatedTime()
+                    .map(|dt| dt.UniversalTime)
+                    .unwrap_or(0);
+                let dur = (end - start).max(0.0);
+                let rel_pos = (pos - start).max(0.0);
+                let clamped_pos = if dur > 0.0 { rel_pos.min(dur) } else { rel_pos };
+                let seek_range = dur > 0.0 && (max_seek - min_seek).max(dur) > 0.5;
+                (clamped_pos, dur, last_updated, seek_range)
+            }
+            Err(_) => (0.0, 0.0, 0, false),
+        };
+
+    let now_ticks = now_winrt_universal_ticks();
+    let now_instant = Instant::now();
+    let position_secs = if let Ok(mut anchor) = timeline_anchor_lock().lock() {
+        compute_live_position(
+            &cache_key,
+            raw_rel_pos,
+            duration_secs,
+            last_updated_ticks,
+            now_ticks,
+            is_playing,
+            playback_rate,
+            now_instant,
+            &mut anchor,
+        )
+    } else {
+        raw_rel_pos
+    };
+    let can_seek = controls_allow_seek && has_seek_range && duration_secs > 0.0;
+    let timeline_updated_at_ms = now_unix_ms();
+
     let thumb_reused = prev_thumb_key == Some(cache_key.as_str());
 
     let (thumbnail_base64, thumb_changed) = if thumb_reused {
@@ -455,11 +791,16 @@ fn fetch_media_state_with_manager(
             is_playing,
             position_secs,
             duration_secs,
+            playback_rate,
+            can_seek,
+            timeline_updated_at_ms,
             thumbnail_base64,
+            thumbnail_unchanged: false,
             available_sources,
         },
         cache_key,
         thumb_changed,
+        Some(active_session),
     ))
 }
 
@@ -477,7 +818,7 @@ fn fetch_media_state_blocking() -> MediaState {
     };
 
     fetch_media_state_with_manager(&manager, None)
-        .map(|(st, _, _)| st)
+        .map(|(st, _, _, _)| st)
         .unwrap_or_default()
 }
 
@@ -490,6 +831,8 @@ fn has_metadata_change(prev: &MediaState, next: &MediaState, thumb_changed: bool
         || prev.source_app_id != next.source_app_id
         || prev.source_name != next.source_name
         || prev.is_playing != next.is_playing
+        || prev.can_seek != next.can_seek
+        || (prev.playback_rate - next.playback_rate).abs() > 0.01
         || (prev.duration_secs - next.duration_secs).abs() > 0.25
     {
         return true;
@@ -507,7 +850,38 @@ fn has_metadata_change(prev: &MediaState, next: &MediaState, thumb_changed: bool
 
 #[cfg(target_os = "windows")]
 fn has_timeline_change(prev: &MediaState, next: &MediaState) -> bool {
-    (prev.position_secs - next.position_secs).abs() >= 0.4
+    if (prev.playback_rate - next.playback_rate).abs() > 0.01
+        || prev.can_seek != next.can_seek
+        || prev.is_playing != next.is_playing
+    {
+        return true;
+    }
+
+    // Extrapolate expected position from `prev` so smooth playback does not fire
+    // redundant timeline IPC events on every safety heartbeat.
+    let expected_pos = if prev.is_playing
+        && prev.timeline_updated_at_ms > 0
+        && next.timeline_updated_at_ms >= prev.timeline_updated_at_ms
+    {
+        let elapsed_secs =
+            ((next.timeline_updated_at_ms - prev.timeline_updated_at_ms) as f64) / 1000.0;
+        let rate = if prev.playback_rate > 0.0 {
+            prev.playback_rate
+        } else {
+            1.0
+        };
+        let advanced = prev.position_secs + elapsed_secs * rate;
+        if prev.duration_secs > 0.0 {
+            advanced.clamp(0.0, prev.duration_secs)
+        } else {
+            advanced.max(0.0)
+        }
+    } else {
+        prev.position_secs
+    };
+
+    let drift_threshold = if prev.is_playing { 1.2 } else { 0.4 };
+    (expected_pos - next.position_secs).abs() >= drift_threshold
 }
 
 #[cfg(target_os = "windows")]
@@ -521,6 +895,9 @@ fn emit_timeline_update(app: &tauri::AppHandle, state: &MediaState) {
         is_playing: state.is_playing,
         position_secs: state.position_secs,
         duration_secs: state.duration_secs,
+        playback_rate: state.playback_rate,
+        can_seek: state.can_seek,
+        timeline_updated_at_ms: state.timeline_updated_at_ms,
     };
     let _ = app.emit_to("capsule", EVENT_MEDIA_TIMELINE_CHANGED, &update);
 }
@@ -539,10 +916,21 @@ pub fn start_smtc_watcher(app: tauri::AppHandle) {
             let mut manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
                 .and_then(|op| op.get())
                 .ok();
+            if let Some(m) = manager.as_ref() {
+                subscribe_manager_events(m);
+            }
+
+            let mut subscribed: Option<SubscribedSession> = None;
 
             let (mut last_state, mut last_thumb_key) = match manager.as_ref() {
                 Some(m) => match fetch_media_state_with_manager(m, None) {
-                    Ok((st, key, _)) => (st, key),
+                    Ok((st, key, _, active_sess)) => {
+                        if let Some(sess) = active_sess {
+                            subscribed =
+                                Some(SubscribedSession::subscribe(st.source_app_id.clone(), sess));
+                        }
+                        (st, key)
+                    }
                     Err(_) => {
                         manager = None;
                         (MediaState::default(), String::new())
@@ -567,12 +955,14 @@ pub fn start_smtc_watcher(app: tauri::AppHandle) {
             let mut last_wake_seq = 0u64;
 
             loop {
+                // Event-driven WinRT handlers wake this loop in <1ms on any track/playback/timeline change.
+                // Relaxed safety timeouts only serve as drift-calibration & COM-recovery heartbeats.
                 let sleep_ms = if last_state.is_playing {
-                    600
+                    4000
                 } else if !last_state.source_app_id.is_empty() {
-                    1500
+                    5000
                 } else {
-                    2500
+                    6000
                 };
 
                 {
@@ -595,23 +985,61 @@ pub fn start_smtc_watcher(app: tauri::AppHandle) {
                     manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
                         .and_then(|op| op.get())
                         .ok();
+                    if let Some(m) = manager.as_ref() {
+                        subscribe_manager_events(m);
+                    }
                 }
 
-                let (mut next_state, next_thumb_key, thumb_changed) = match manager.as_ref() {
-                    Some(m) => match fetch_media_state_with_manager(m, Some(&last_thumb_key)) {
-                        Ok(res) => res,
-                        Err(_) => {
-                            // Reset SessionManager on COM/RPC errors so subsequent ticks reconnect
-                            manager = None;
-                            (
-                                MediaState::default(),
-                                String::new(),
-                                !last_thumb_key.is_empty(),
-                            )
+                let (mut next_state, next_thumb_key, thumb_changed, active_sess) =
+                    match manager.as_ref() {
+                        Some(m) => match fetch_media_state_with_manager(m, Some(&last_thumb_key)) {
+                            Ok(res) => res,
+                            Err(_) => {
+                                // Reset SessionManager on COM/RPC errors so subsequent ticks reconnect
+                                if let Some(prev_sub) = subscribed.take() {
+                                    prev_sub.unsubscribe();
+                                }
+                                manager = None;
+                                (
+                                    MediaState::default(),
+                                    String::new(),
+                                    !last_thumb_key.is_empty(),
+                                    None,
+                                )
+                            }
+                        },
+                        None => (
+                            MediaState::default(),
+                            String::new(),
+                            !last_thumb_key.is_empty(),
+                            None,
+                        ),
+                    };
+
+                // Re-subscribe WinRT session events whenever active session changes
+                match (&subscribed, active_sess) {
+                    (Some(cur), Some(new_sess)) if cur.app_id != next_state.source_app_id => {
+                        if let Some(prev_sub) = subscribed.take() {
+                            prev_sub.unsubscribe();
                         }
-                    },
-                    None => (MediaState::default(), String::new(), !last_thumb_key.is_empty()),
-                };
+                        subscribed = Some(SubscribedSession::subscribe(
+                            next_state.source_app_id.clone(),
+                            new_sess,
+                        ));
+                    }
+                    (None, Some(new_sess)) => {
+                        subscribed = Some(SubscribedSession::subscribe(
+                            next_state.source_app_id.clone(),
+                            new_sess,
+                        ));
+                    }
+                    (Some(_), None) => {
+                        if let Some(prev_sub) = subscribed.take() {
+                            prev_sub.unsubscribe();
+                        }
+                    }
+                    _ => {}
+                }
 
                 let meta_changed = has_metadata_change(&last_state, &next_state, thumb_changed);
                 let timeline_changed =
@@ -619,7 +1047,8 @@ pub fn start_smtc_watcher(app: tauri::AppHandle) {
 
                 if meta_changed {
                     // Carry over existing thumbnail without re-reading/re-cloning when track key matched
-                    if !thumb_changed && next_thumb_key == last_thumb_key {
+                    let thumb_reused = !thumb_changed && next_thumb_key == last_thumb_key;
+                    if thumb_reused {
                         next_state.thumbnail_base64 = last_state.thumbnail_base64.take();
                     }
 
@@ -631,9 +1060,28 @@ pub fn start_smtc_watcher(app: tauri::AppHandle) {
                         && !next_state.source_name.trim().is_empty();
 
                     if let Ok(mut guard) = state_lock().write() {
-                        *guard = next_state.clone();
+                        if thumb_reused && guard.thumbnail_base64.is_some() {
+                            let existing_thumb = guard.thumbnail_base64.take();
+                            let saved_next_thumb = next_state.thumbnail_base64.take();
+                            *guard = next_state.clone();
+                            guard.thumbnail_base64 = existing_thumb;
+                            next_state.thumbnail_base64 = saved_next_thumb;
+                        } else {
+                            *guard = next_state.clone();
+                        }
                     }
-                    emit_media_state(&app, &next_state);
+
+                    if thumb_reused {
+                        // Omit multi-MB Base64 cover art on same-track play/pause IPC updates;
+                        // frontend preserves its current thumbnail when `thumbnailUnchanged` is true.
+                        let saved_thumb = next_state.thumbnail_base64.take();
+                        next_state.thumbnail_unchanged = true;
+                        emit_media_state(&app, &next_state);
+                        next_state.thumbnail_unchanged = false;
+                        next_state.thumbnail_base64 = saved_thumb;
+                    } else {
+                        emit_media_state(&app, &next_state);
+                    }
 
                     if should_pop {
                         crate::window_mgr::trigger_track_change_pop_internal(&app);
@@ -654,9 +1102,15 @@ pub fn start_smtc_watcher(app: tauri::AppHandle) {
                         guard.position_secs = next_state.position_secs;
                         guard.duration_secs = next_state.duration_secs;
                         guard.is_playing = next_state.is_playing;
+                        guard.playback_rate = next_state.playback_rate;
+                        guard.can_seek = next_state.can_seek;
+                        guard.timeline_updated_at_ms = next_state.timeline_updated_at_ms;
                     }
                     emit_timeline_update(&app, &next_state);
                     last_state.position_secs = next_state.position_secs;
+                    last_state.playback_rate = next_state.playback_rate;
+                    last_state.can_seek = next_state.can_seek;
+                    last_state.timeline_updated_at_ms = next_state.timeline_updated_at_ms;
                 }
             }
         });
@@ -688,7 +1142,7 @@ where
 pub async fn get_media_state() -> Result<MediaState, String> {
     if STATE_INITIALIZED.load(Ordering::Acquire) {
         if let Ok(guard) = state_lock().read() {
-            return Ok(guard.clone());
+            return Ok(extrapolate_cached_media_state(guard.clone()));
         }
     }
 
@@ -707,7 +1161,7 @@ pub async fn get_media_state() -> Result<MediaState, String> {
 #[cfg(not(target_os = "windows"))]
 #[tauri::command]
 pub async fn get_media_state() -> Result<MediaState, String> {
-    Ok(MediaState::default())
+    Ok(extrapolate_cached_media_state(MediaState::default()))
 }
 
 #[cfg(target_os = "windows")]
@@ -788,6 +1242,16 @@ pub async fn media_seek(position_secs: f64) -> Result<(), String> {
     if !position_secs.is_finite() {
         return Err("Invalid seek position".to_string());
     }
+    let clamped_req = position_secs.max(0.0);
+
+    // Pin local anchor immediately so browser seek acknowledgement never snaps UI backward
+    if let Ok(mut anchor) = timeline_anchor_lock().lock() {
+        let now = Instant::now();
+        anchor.anchor_pos = clamped_req;
+        anchor.anchor_instant = now;
+        anchor.pending_seek_until = Some(now + Duration::from_millis(1200));
+    }
+
     let res = tauri::async_runtime::spawn_blocking(move || {
         with_active_session(|session| {
             let (start_ticks, end_ticks) = match session.GetTimelineProperties() {
@@ -797,7 +1261,7 @@ pub async fn media_seek(position_secs: f64) -> Result<(), String> {
                 ),
                 Err(_) => (0, 0),
             };
-            let offset_ticks = (position_secs.max(0.0) * TICKS_PER_SEC).round() as i64;
+            let offset_ticks = (clamped_req * TICKS_PER_SEC).round() as i64;
             let mut target_ticks = start_ticks.saturating_add(offset_ticks);
             if end_ticks > start_ticks {
                 target_ticks = target_ticks.clamp(start_ticks, end_ticks);
@@ -869,12 +1333,91 @@ mod tests {
     }
 
     #[test]
+    fn extrapolates_browser_static_snapshot_using_last_updated_time_and_rate() {
+        let mut anchor = TimelineAnchor::default();
+        let t0 = Instant::now();
+        let last_updated = WIN_TO_UNIX_EPOCH_TICKS + 1_000_000 * 10_000_000;
+        // Browser reported Position=10s at t=last_updated, now is 20s later at 1.5x speed -> 40s
+        let now_ticks = last_updated + 20 * 10_000_000;
+        let pos = compute_live_position(
+            "chrome|Video|Channel|",
+            10.0,
+            240.0,
+            last_updated,
+            now_ticks,
+            true,
+            1.5,
+            t0,
+            &mut anchor,
+        );
+        assert!((pos - 40.0).abs() < 0.01);
+
+        // When paused without updating raw Position, freeze at extrapolated position instead of snapping back to 10s
+        let paused_pos = compute_live_position(
+            "chrome|Video|Channel|",
+            10.0,
+            240.0,
+            last_updated,
+            now_ticks + 5 * 10_000_000,
+            false,
+            1.5,
+            t0,
+            &mut anchor,
+        );
+        assert!((paused_pos - 40.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn extrapolates_clamped_to_duration_and_handles_missing_timestamp_via_monotonic_anchor() {
+        let mut anchor = TimelineAnchor::default();
+        let t0 = Instant::now();
+        let p0 = compute_live_position(
+            "edge|Song|Artist|",
+            0.0,
+            180.0,
+            0,
+            WIN_TO_UNIX_EPOCH_TICKS,
+            true,
+            1.0,
+            t0,
+            &mut anchor,
+        );
+        assert_eq!(p0, 0.0);
+
+        let p1 = compute_live_position(
+            "edge|Song|Artist|",
+            0.0,
+            180.0,
+            0,
+            WIN_TO_UNIX_EPOCH_TICKS,
+            true,
+            1.0,
+            t0 + std::time::Duration::from_secs(12),
+            &mut anchor,
+        );
+        assert!((p1 - 12.0).abs() < 0.01);
+
+        // Clamps to duration
+        let p2 = compute_live_position(
+            "edge|Song|Artist|",
+            0.0,
+            180.0,
+            0,
+            WIN_TO_UNIX_EPOCH_TICKS,
+            true,
+            1.0,
+            t0 + std::time::Duration::from_secs(999),
+            &mut anchor,
+        );
+        assert_eq!(p2, 180.0);
+    }
+
+    #[test]
     fn start_or_resume_pops_when_identity_present() {
         let prev = media("Song A", "Artist A", "Spotify.exe", false);
         let next = media("Song A", "Artist A", "Spotify.exe", true);
         assert!(should_pop_on_media_transition(&prev, &next));
 
-        // Even if only source_app_id is populated when playback starts
         let prev_empty_meta = media("", "", "", false);
         let next_source_only = media("", "", "Spotify.exe", true);
         assert!(should_pop_on_media_transition(&prev_empty_meta, &next_source_only));

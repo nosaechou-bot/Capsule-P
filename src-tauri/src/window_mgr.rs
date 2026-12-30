@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 #[cfg(not(target_os = "windows"))]
 use tauri::PhysicalPosition;
@@ -74,6 +74,8 @@ pub struct WindowMgrState {
     pub manual_click_through: AtomicBool,
     pub hit_rects: Mutex<Vec<LogicalRect>>,
     pub hit_rects_initialized: AtomicBool,
+    pub ole_drag_active: AtomicBool,
+    pub shelf_drag_out_passthrough: AtomicBool,
 }
 
 impl Default for WindowMgrState {
@@ -88,6 +90,92 @@ impl Default for WindowMgrState {
             manual_click_through: AtomicBool::new(false),
             hit_rects: Mutex::new(Vec::new()),
             hit_rects_initialized: AtomicBool::new(false),
+            ole_drag_active: AtomicBool::new(false),
+            shelf_drag_out_passthrough: AtomicBool::new(false),
+        }
+    }
+}
+
+pub fn set_ole_drag_active(app: &AppHandle, active: bool) {
+    if let Some(state) = app.try_state::<WindowMgrState>() {
+        state.ole_drag_active.store(active, Ordering::Relaxed);
+    }
+}
+
+/// Immediately toggles OS-level click-through (`WS_EX_TRANSPARENT`) while an outgoing
+/// Drop Shelf native `DoDragDrop` is running so the transparent capsule window never
+/// blocks external drop targets or inputs underneath. When `active` becomes `false`,
+/// synchronously re-evaluates `GetCursorPos` against `hit_rects` and restores
+/// `WS_EX_TRANSPARENT` immediately instead of waiting up to 120ms for the monitor thread.
+pub fn set_shelf_drag_out_passthrough(app: &AppHandle, active: bool) {
+    if let Some(state) = app.try_state::<WindowMgrState>() {
+        state
+            .shelf_drag_out_passthrough
+            .store(active, Ordering::SeqCst);
+        #[cfg(target_os = "windows")]
+        if let Some(window) = app.get_webview_window("capsule") {
+            if let Ok(raw_hwnd) = window.hwnd() {
+                let hwnd = HWND(raw_hwnd.0);
+                let want_os_ct = if active {
+                    true
+                } else {
+                    let currently_revealed = state.is_revealed.load(Ordering::Relaxed);
+                    let os_visible =
+                        unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
+                    let revealed_and_visible = currently_revealed && os_visible;
+                    let user_or_game_ct = state.click_through_active.load(Ordering::Relaxed)
+                        || state.manual_click_through.load(Ordering::Relaxed)
+                        || state.game_click_through_active.load(Ordering::Relaxed)
+                        || state.manual_hidden.load(Ordering::Relaxed);
+                    let mut pt = POINT::default();
+                    let cursor_ok = unsafe { GetCursorPos(&mut pt).is_ok() };
+                    let win_scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+                    let win_origin = if revealed_and_visible && cursor_ok {
+                        get_window_client_origin(hwnd)
+                    } else {
+                        None
+                    };
+                    let win_rect = if revealed_and_visible && cursor_ok {
+                        get_window_rect_win32(hwnd)
+                    } else {
+                        None
+                    };
+                    let cursor_in_hwnd =
+                        revealed_and_visible && cursor_ok && point_in_rect_padded(pt, win_rect, 12);
+                    let hit_rects_ready = state.hit_rects_initialized.load(Ordering::Relaxed);
+                    let cursor_on_visible_ui = if revealed_and_visible && cursor_ok {
+                        state
+                            .hit_rects
+                            .lock()
+                            .map(|guard| {
+                                is_cursor_in_hit_rects_or_fallback(
+                                    pt.x,
+                                    pt.y,
+                                    win_origin,
+                                    win_scale,
+                                    hit_rects_ready,
+                                    &guard,
+                                    compute_interactive_hit_pad(false),
+                                    cursor_in_hwnd,
+                                )
+                            })
+                            .unwrap_or(cursor_in_hwnd)
+                    } else {
+                        false
+                    };
+                    compute_effective_os_click_through(
+                        user_or_game_ct,
+                        revealed_and_visible,
+                        false,
+                        cursor_on_visible_ui,
+                        false,
+                    )
+                };
+                set_capsule_click_through_win32(app, hwnd, want_os_ct);
+                state
+                    .os_click_through_active
+                    .store(want_os_ct, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -240,6 +328,54 @@ pub fn is_point_in_hit_rects_screen(
         }
     }
     false
+}
+
+/// Hysteresis padding (in CSS logical px) for OS-level `WS_EX_TRANSPARENT` hit-testing.
+/// Entering visible UI uses a tighter 6px border; once interactive, leaving relaxes to 18px
+/// so minor pointer drift or spring morphs near the capsule edge never flap `WS_EX_TRANSPARENT`
+/// and trigger synthetic WebView2 `mouseleave` oscillations.
+pub fn compute_interactive_hit_pad(was_interactive: bool) -> f64 {
+    if was_interactive {
+        18.0
+    } else {
+        6.0
+    }
+}
+
+/// Expands the interactive hit-test border while an external OLE drag approaches the capsule
+/// with Drop Shelf enabled so `WS_EX_TRANSPARENT` clears before the pointer crosses the edge.
+pub fn compute_interactive_hit_pad_for_drag(
+    was_interactive: bool,
+    external_drag_for_shelf: bool,
+) -> f64 {
+    if external_drag_for_shelf {
+        26.0
+    } else {
+        compute_interactive_hit_pad(was_interactive)
+    }
+}
+
+/// Evaluates whether the cursor is over visible UI hit rects, falling back to the
+/// window bounding box if `hit_rects` has not been initialized yet or is transiently empty.
+pub fn is_cursor_in_hit_rects_or_fallback(
+    pt_x: i32,
+    pt_y: i32,
+    win_origin: Option<(i32, i32)>,
+    scale: f64,
+    hit_rects_ready: bool,
+    rects: &[LogicalRect],
+    pad_logical: f64,
+    fallback_in_window: bool,
+) -> bool {
+    if hit_rects_ready && !rects.is_empty() {
+        win_origin
+            .map(|(ox, oy)| {
+                is_point_in_hit_rects_screen(pt_x, pt_y, ox, oy, scale, rects, pad_logical)
+            })
+            .unwrap_or(false)
+    } else {
+        fallback_in_window
+    }
 }
 
 /// Computes the actual OS-level `WS_EX_TRANSPARENT` state.
@@ -396,22 +532,15 @@ pub fn init_capsule_window_styles(app: &AppHandle) {
             let hwnd = HWND(raw_hwnd.0);
             let start_transparent = settings_store::get_window_monitor_settings(app).visibility_mode
                 == VisibilityMode::EdgeAutohide;
-            unsafe {
-                let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
-                let mut new_style =
-                    ex_style | (WS_EX_NOACTIVATE.0 as i32) | (WS_EX_LAYERED.0 as i32);
-                if start_transparent {
-                    new_style |= WS_EX_TRANSPARENT.0 as i32;
-                }
-                if new_style != ex_style {
-                    SetWindowLongW(hwnd, GWL_EXSTYLE, new_style);
-                }
-            }
-            if start_transparent {
-                let _ = window.set_ignore_cursor_events(true);
-                if let Some(state) = app.try_state::<WindowMgrState>() {
-                    state.os_click_through_active.store(true, Ordering::Relaxed);
-                }
+            // Pure Win32 GWL_EXSTYLE update (never call `window.set_ignore_cursor_events` on Windows:
+            // `tao`'s `WindowFlags::apply_diff` calls `ShowWindow(SW_HIDE)` whenever `WindowFlags::VISIBLE`
+            // is false—which it always is for our `visible: false` + `SWP_SHOWWINDOW` capsule—and wipes
+            // `WS_EX_NOACTIVATE` / `WS_EX_LAYERED`).
+            apply_ws_ex_transparent(hwnd, start_transparent);
+            if let Some(state) = app.try_state::<WindowMgrState>() {
+                state
+                    .os_click_through_active
+                    .store(start_transparent, Ordering::Relaxed);
             }
             crate::backdrop_capture::reapply_capture_affinity_if_active(app, hwnd);
         }
@@ -421,20 +550,25 @@ pub fn init_capsule_window_styles(app: &AppHandle) {
 #[cfg(not(target_os = "windows"))]
 pub fn init_capsule_window_styles(_app: &AppHandle) {}
 
+/// Pure Win32 `GWL_EXSTYLE` bitmask transition for the floating capsule window.
+/// Always preserves `WS_EX_NOACTIVATE | WS_EX_LAYERED` and unrelated bits (such as `WS_EX_TOPMOST`)
+/// while toggling only `WS_EX_TRANSPARENT`.
+#[cfg(target_os = "windows")]
+pub fn compute_capsule_ex_style(current_ex_style: i32, transparent: bool) -> i32 {
+    let base = current_ex_style | (WS_EX_NOACTIVATE.0 as i32) | (WS_EX_LAYERED.0 as i32);
+    if transparent {
+        base | (WS_EX_TRANSPARENT.0 as i32)
+    } else {
+        base & !(WS_EX_TRANSPARENT.0 as i32)
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn apply_ws_ex_transparent(hwnd: HWND, transparent: bool) -> bool {
     unsafe {
         let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
         let had_layered = (ex_style & (WS_EX_LAYERED.0 as i32)) != 0;
-        let new_style = if transparent {
-            ex_style
-                | (WS_EX_NOACTIVATE.0 as i32)
-                | (WS_EX_LAYERED.0 as i32)
-                | (WS_EX_TRANSPARENT.0 as i32)
-        } else {
-            (ex_style | (WS_EX_NOACTIVATE.0 as i32) | (WS_EX_LAYERED.0 as i32))
-                & !(WS_EX_TRANSPARENT.0 as i32)
-        };
+        let new_style = compute_capsule_ex_style(ex_style, transparent);
         if new_style != ex_style {
             SetWindowLongW(hwnd, GWL_EXSTYLE, new_style);
         }
@@ -443,13 +577,10 @@ fn apply_ws_ex_transparent(hwnd: HWND, transparent: bool) -> bool {
 }
 
 #[cfg(target_os = "windows")]
-fn set_capsule_click_through_win32(
-    app: &AppHandle,
-    window: &tauri::WebviewWindow,
-    hwnd: HWND,
-    transparent: bool,
-) {
-    let _ = window.set_ignore_cursor_events(transparent);
+fn set_capsule_click_through_win32(app: &AppHandle, hwnd: HWND, transparent: bool) {
+    // Directly mutate `WS_EX_TRANSPARENT` via Win32 `SetWindowLongW` instead of
+    // `window.set_ignore_cursor_events`, because `tao`'s `apply_diff` forces
+    // `ShowWindow(SW_HIDE)` on windows shown via raw `SWP_SHOWWINDOW` and strips `WS_EX_NOACTIVATE`.
     if apply_ws_ex_transparent(hwnd, transparent) {
         crate::backdrop_capture::reapply_capture_affinity_if_active(app, hwnd);
     }
@@ -541,74 +672,120 @@ fn query_quns_state() -> (bool, bool) {
 }
 
 #[cfg(target_os = "windows")]
+#[derive(Default)]
+struct GameDetectCache {
+    last_fg_hwnd: usize,
+    last_fg_pid: u32,
+    last_fg_is_shell: bool,
+    last_class_name: String,
+    last_quns: (bool, bool),
+    last_quns_at: Option<Instant>,
+    last_borderless_fs: bool,
+}
+
+#[cfg(target_os = "windows")]
 fn detect_game_input_state(
     enabled: bool,
     cursor_moved: bool,
     hidden_tracker: &mut CursorHiddenTracker,
+    cache: &mut GameDetectCache,
+    now: Instant,
 ) -> GameInputState {
     if !enabled {
         hidden_tracker.update(false, false, false);
+        cache.last_fg_hwnd = 0;
+        cache.last_quns = (false, false);
+        cache.last_quns_at = None;
+        cache.last_borderless_fs = false;
         return GameInputState::default();
     }
 
-    let (quns_d3d_exclusive, quns_busy_raw) = query_quns_state();
-
     let fg = unsafe { GetForegroundWindow() };
+    let fg_raw = fg.0 as usize;
+    let fg_changed = fg_raw != cache.last_fg_hwnd;
     let current_pid = std::process::id();
-    let mut fg_pid: u32 = 0;
+
+    if fg_changed {
+        cache.last_fg_hwnd = fg_raw;
+        cache.last_fg_pid = 0;
+        cache.last_fg_is_shell = true;
+        cache.last_class_name.clear();
+        if !fg.is_invalid() {
+            let mut pid: u32 = 0;
+            unsafe {
+                GetWindowThreadProcessId(fg, Some(&mut pid));
+            }
+            cache.last_fg_pid = pid;
+            if pid != 0 && pid != current_pid {
+                let mut class_buf = [0u16; 64];
+                let class_len = unsafe { GetClassNameW(fg, &mut class_buf) };
+                if class_len > 0 {
+                    cache.last_class_name =
+                        String::from_utf16_lossy(&class_buf[..class_len as usize]);
+                }
+                cache.last_fg_is_shell = is_shell_window_class(&cache.last_class_name);
+            }
+        }
+    }
+
+    // Rate-limit COM/Shell SHQueryUserNotificationState RPC to 400ms when foreground window
+    // hasn't changed and wasn't in fullscreen/busy state; re-query immediately otherwise.
+    let need_quns = fg_changed
+        || cache.last_quns.0
+        || cache.last_quns.1
+        || cache.last_borderless_fs
+        || cache
+            .last_quns_at
+            .map(|t| now.duration_since(t) >= Duration::from_millis(400))
+            .unwrap_or(true);
+    if need_quns {
+        cache.last_quns = query_quns_state();
+        cache.last_quns_at = Some(now);
+    }
+    let (quns_d3d_exclusive, quns_busy_raw) = cache.last_quns;
+
     let mut borderless_fullscreen = false;
     let mut fg_is_external_app = false;
     let mut fg_mon_rect: Option<(i32, i32, i32, i32)> = None;
 
-    if !fg.is_invalid() {
-        unsafe {
-            GetWindowThreadProcessId(fg, Some(&mut fg_pid));
-        }
-        if fg_pid != 0 && fg_pid != current_pid {
-            let mut class_buf = [0u16; 64];
-            let class_len = unsafe { GetClassNameW(fg, &mut class_buf) };
-            let class_name = if class_len > 0 {
-                String::from_utf16_lossy(&class_buf[..class_len as usize])
-            } else {
-                String::new()
-            };
-
-            if !is_shell_window_class(&class_name) {
-                fg_is_external_app = true;
-                let visible = unsafe { IsWindowVisible(fg).as_bool() };
-                let iconic = unsafe { IsIconic(fg).as_bool() };
-                if visible && !iconic {
-                    let mut win_rect = RECT::default();
-                    if unsafe { GetWindowRect(fg, &mut win_rect).is_ok() } {
-                        let (work_rect, mon_rect) = get_monitor_rects_for_hwnd(Some(fg));
-                        fg_mon_rect = Some((
-                            mon_rect.left,
-                            mon_rect.top,
-                            mon_rect.right,
-                            mon_rect.bottom,
-                        ));
-                        let style = unsafe { GetWindowLongW(fg, GWL_STYLE) };
-                        let has_caption =
-                            (style & (WS_CAPTION.0 as i32)) == (WS_CAPTION.0 as i32);
-                        let is_zoomed = unsafe { IsZoomed(fg).as_bool() };
-                        borderless_fullscreen = is_borderless_fullscreen_candidate(
-                            (win_rect.left, win_rect.top, win_rect.right, win_rect.bottom),
-                            (mon_rect.left, mon_rect.top, mon_rect.right, mon_rect.bottom),
-                            (
-                                work_rect.left,
-                                work_rect.top,
-                                work_rect.right,
-                                work_rect.bottom,
-                            ),
-                            has_caption,
-                            is_zoomed,
-                            &class_name,
-                        );
-                    }
-                }
+    if !fg.is_invalid()
+        && cache.last_fg_pid != 0
+        && cache.last_fg_pid != current_pid
+        && !cache.last_fg_is_shell
+    {
+        fg_is_external_app = true;
+        let visible = unsafe { IsWindowVisible(fg).as_bool() };
+        let iconic = unsafe { IsIconic(fg).as_bool() };
+        if visible && !iconic {
+            let mut win_rect = RECT::default();
+            if unsafe { GetWindowRect(fg, &mut win_rect).is_ok() } {
+                let (work_rect, mon_rect) = get_monitor_rects_for_hwnd(Some(fg));
+                fg_mon_rect = Some((
+                    mon_rect.left,
+                    mon_rect.top,
+                    mon_rect.right,
+                    mon_rect.bottom,
+                ));
+                let style = unsafe { GetWindowLongW(fg, GWL_STYLE) };
+                let has_caption = (style & (WS_CAPTION.0 as i32)) == (WS_CAPTION.0 as i32);
+                let is_zoomed = unsafe { IsZoomed(fg).as_bool() };
+                borderless_fullscreen = is_borderless_fullscreen_candidate(
+                    (win_rect.left, win_rect.top, win_rect.right, win_rect.bottom),
+                    (mon_rect.left, mon_rect.top, mon_rect.right, mon_rect.bottom),
+                    (
+                        work_rect.left,
+                        work_rect.top,
+                        work_rect.right,
+                        work_rect.bottom,
+                    ),
+                    has_caption,
+                    is_zoomed,
+                    &cache.last_class_name,
+                );
             }
         }
     }
+    cache.last_borderless_fs = borderless_fullscreen;
 
     let mut cursor_tightly_clipped = false;
     let mut cursor_monitor_clipped = false;
@@ -795,18 +972,26 @@ fn is_cursor_in_hot_zone_cached(
 }
 
 #[cfg(target_os = "windows")]
-fn is_cursor_in_window(pt: POINT, hwnd: HWND, pad: i32) -> bool {
+fn get_window_rect_win32(hwnd: HWND) -> Option<RECT> {
     unsafe {
         let mut rect = RECT::default();
         if GetWindowRect(hwnd, &mut rect).is_ok() {
-            pt.x >= rect.left - pad
-                && pt.x <= rect.right + pad
-                && pt.y >= rect.top - pad
-                && pt.y <= rect.bottom + pad
+            Some(rect)
         } else {
-            false
+            None
         }
     }
+}
+
+#[cfg(target_os = "windows")]
+fn point_in_rect_padded(pt: POINT, rect: Option<RECT>, pad: i32) -> bool {
+    rect.map(|r| {
+        pt.x >= r.left - pad
+            && pt.x <= r.right + pad
+            && pt.y >= r.top - pad
+            && pt.y <= r.bottom + pad
+    })
+    .unwrap_or(false)
 }
 
 #[cfg(target_os = "windows")]
@@ -947,20 +1132,34 @@ pub fn start_window_monitor(app: AppHandle) {
         .spawn(move || {
             let mut leave_started_at: Option<Instant> = None;
             let mut hiding_started_at: Option<Instant> = None;
+            let mut revealed_at: Option<Instant> = None;
             let mut cached_window: Option<(tauri::WebviewWindow, HWND)> = None;
             let mut cached_monitor: Option<CachedMonitor> = None;
             let mut cached_monitor_scale: f64 = 1.0;
             let mut cached_near_edge: bool = false;
             let mut last_cursor: Option<POINT> = None;
+            let mut last_cursor_move_at = Instant::now();
             let mut last_dock: Option<DockPosition> = None;
             let mut cached_hot_zone_wa: Option<RECT> = None;
             let mut cursor_hidden_tracker = CursorHiddenTracker::default();
+            let mut game_detect_cache = GameDetectCache::default();
             let mut cached_game_state = GameInputState::default();
             let mut last_game_check: Option<Instant> = None;
             let mut last_game_setting: bool = initial_settings.game_auto_click_through;
+            let mut cursor_moved_since_game_check: bool = false;
             let mut prev_lbutton_down: bool = false;
             let mut dragging_from_capsule: bool = false;
             let mut prev_in_hot_zone: bool = false;
+            let mut prev_cursor_on_visible_ui: bool = false;
+            let mut last_virtual_screen: (i32, i32, i32, i32) = unsafe {
+                (
+                    GetSystemMetrics(SM_XVIRTUALSCREEN),
+                    GetSystemMetrics(SM_YVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                )
+            };
+            let mut last_display_check = Instant::now();
 
             loop {
                 let settings = settings_store::get_window_monitor_settings(&app);
@@ -986,7 +1185,7 @@ pub fn start_window_monitor(app: AppHandle) {
                 let sync_os_ct = |want_os_ct: bool| {
                     let prev_os_ct = state.os_click_through_active.load(Ordering::Relaxed);
                     if want_os_ct != prev_os_ct {
-                        set_capsule_click_through_win32(&app, window, hwnd, want_os_ct);
+                        set_capsule_click_through_win32(&app, hwnd, want_os_ct);
                         state
                             .os_click_through_active
                             .store(want_os_ct, Ordering::Relaxed);
@@ -1012,8 +1211,10 @@ pub fn start_window_monitor(app: AppHandle) {
                 if state.manual_hidden.load(Ordering::Relaxed) {
                     leave_started_at = None;
                     hiding_started_at = None;
+                    revealed_at = None;
                     dragging_from_capsule = false;
                     prev_in_hot_zone = false;
+                    prev_cursor_on_visible_ui = false;
                     sync_os_ct(true);
                     if state.is_revealed.swap(false, Ordering::Relaxed) {
                         hide_capsule_window(hwnd);
@@ -1023,18 +1224,32 @@ pub fn start_window_monitor(app: AppHandle) {
                     continue;
                 }
 
-                // 2. Game / fullscreen Ghost Click-Through detection
+                if cursor_moved {
+                    last_cursor_move_at = now;
+                    cursor_moved_since_game_check = true;
+                }
+
+                // 2. Game / fullscreen Ghost Click-Through detection (throttled to >=100ms to avoid 60Hz Win32 polling storms)
                 let need_game_refresh = settings.game_auto_click_through != last_game_setting
-                    || cursor_moved
                     || last_game_check
-                        .map(|t| now.duration_since(t) >= Duration::from_millis(120))
+                        .map(|t| {
+                            let min_interval = if cursor_moved_since_game_check {
+                                Duration::from_millis(100)
+                            } else {
+                                Duration::from_millis(140)
+                            };
+                            now.duration_since(t) >= min_interval
+                        })
                         .unwrap_or(true);
                 if need_game_refresh {
                     cached_game_state = detect_game_input_state(
                         settings.game_auto_click_through,
-                        cursor_moved,
+                        cursor_moved_since_game_check,
                         &mut cursor_hidden_tracker,
+                        &mut game_detect_cache,
+                        now,
                     );
+                    cursor_moved_since_game_check = false;
                     last_game_check = Some(now);
                     last_game_setting = settings.game_auto_click_through;
                     state
@@ -1067,43 +1282,104 @@ pub fn start_window_monitor(app: AppHandle) {
                     let _ = app.emit_to("capsule", "window:click-through-changed", desired_user_ct);
                 }
 
+                // Periodically detect monitor hot-plug / resolution changes (every ~1.5s)
+                if now.duration_since(last_display_check) >= Duration::from_millis(1500) {
+                    last_display_check = now;
+                    let cur_vs = unsafe {
+                        (
+                            GetSystemMetrics(SM_XVIRTUALSCREEN),
+                            GetSystemMetrics(SM_YVIRTUALSCREEN),
+                            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                        )
+                    };
+                    if cur_vs != last_virtual_screen {
+                        last_virtual_screen = cur_vs;
+                        crate::backdrop_capture::invalidate_backdrop_cache(&app);
+                        let _ = reposition_capsule_from_dock(&app, settings.dock_position);
+                        cached_monitor_scale = window.scale_factor().unwrap_or(cached_monitor_scale);
+                    }
+                }
+
                 let hit_rects_ready = state.hit_rects_initialized.load(Ordering::Relaxed);
-                let hit_rects_snapshot: Vec<LogicalRect> = state
-                    .hit_rects
-                    .lock()
-                    .map(|g| g.clone())
-                    .unwrap_or_default();
-                let win_scale = window.scale_factor().unwrap_or(cached_monitor_scale).max(0.5);
-                let win_origin = if revealed_and_visible {
+                let win_scale = cached_monitor_scale.max(0.5);
+                let win_origin = if revealed_and_visible && cursor_ok {
                     get_window_client_origin(hwnd)
                 } else {
                     None
                 };
-                let cursor_in_hwnd =
-                    revealed_and_visible && cursor_ok && is_cursor_in_window(pt, hwnd, 12);
-                let cursor_on_visible_ui = if revealed_and_visible && cursor_ok && hit_rects_ready {
-                    win_origin
-                        .map(|(ox, oy)| {
-                            is_point_in_hit_rects_screen(
-                                pt.x,
-                                pt.y,
-                                ox,
-                                oy,
-                                win_scale,
-                                &hit_rects_snapshot,
-                                4.0,
-                            )
-                        })
-                        .unwrap_or(false)
+                let win_rect = if revealed_and_visible && cursor_ok {
+                    get_window_rect_win32(hwnd)
                 } else {
-                    false
+                    None
                 };
-
+                let cursor_in_hwnd =
+                    revealed_and_visible && cursor_ok && point_in_rect_padded(pt, win_rect, 12);
                 let lbutton_down =
                     unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 };
                 if !lbutton_down {
                     dragging_from_capsule = false;
-                } else if !prev_lbutton_down {
+                    if state.ole_drag_active.load(Ordering::Relaxed) {
+                        state.ole_drag_active.store(false, Ordering::Relaxed);
+                    }
+                }
+                let ole_drag_active = state.ole_drag_active.load(Ordering::Relaxed);
+                let external_drag_for_shelf = settings.fun_drop_shelf_enabled
+                    && lbutton_down
+                    && prev_lbutton_down
+                    && !dragging_from_capsule;
+                let interactive_pad = compute_interactive_hit_pad_for_drag(
+                    prev_cursor_on_visible_ui,
+                    external_drag_for_shelf,
+                );
+                let need_hover_check = settings.visibility_mode == VisibilityMode::EdgeAutohide;
+                let hover_fallback_in_win = if need_hover_check && revealed_and_visible && cursor_ok {
+                    let window_pad = (18.0 * win_scale).round() as i32;
+                    point_in_rect_padded(pt, win_rect, window_pad)
+                } else {
+                    false
+                };
+                // Single Mutex lock per tick for both click-through and EdgeAutohide hover-keep checks
+                let (cursor_on_visible_ui, cursor_in_ui_hover) =
+                    if revealed_and_visible && cursor_ok {
+                        state
+                            .hit_rects
+                            .lock()
+                            .map(|guard| {
+                                let on_ui = is_cursor_in_hit_rects_or_fallback(
+                                    pt.x,
+                                    pt.y,
+                                    win_origin,
+                                    win_scale,
+                                    hit_rects_ready,
+                                    &guard,
+                                    interactive_pad,
+                                    cursor_in_hwnd,
+                                );
+                                let in_hover = if need_hover_check {
+                                    is_cursor_in_hit_rects_or_fallback(
+                                        pt.x,
+                                        pt.y,
+                                        win_origin,
+                                        win_scale,
+                                        hit_rects_ready,
+                                        &guard,
+                                        20.0,
+                                        hover_fallback_in_win,
+                                    )
+                                } else {
+                                    false
+                                };
+                                (on_ui, in_hover)
+                            })
+                            .unwrap_or((cursor_in_hwnd, hover_fallback_in_win))
+                    } else {
+                        (false, false)
+                    };
+                prev_cursor_on_visible_ui =
+                    revealed_and_visible && hiding_started_at.is_none() && cursor_on_visible_ui;
+
+                if lbutton_down && !prev_lbutton_down {
                     dragging_from_capsule = revealed_and_visible
                         && hiding_started_at.is_none()
                         && cursor_on_visible_ui
@@ -1111,13 +1387,15 @@ pub fn start_window_monitor(app: AppHandle) {
                 }
                 prev_lbutton_down = lbutton_down;
 
-                let desired_os_ct = compute_effective_os_click_through(
-                    desired_user_ct,
-                    revealed_and_visible,
-                    hiding_started_at.is_some(),
-                    cursor_on_visible_ui,
-                    dragging_from_capsule,
-                );
+                let shelf_drag_out = state.shelf_drag_out_passthrough.load(Ordering::Acquire);
+                let desired_os_ct = shelf_drag_out
+                    || compute_effective_os_click_through(
+                        desired_user_ct,
+                        revealed_and_visible,
+                        hiding_started_at.is_some(),
+                        cursor_on_visible_ui,
+                        dragging_from_capsule || ole_drag_active,
+                    );
                 sync_os_ct(desired_os_ct);
 
                 // 4. Always-visible vs Edge Auto-Hide
@@ -1132,9 +1410,12 @@ pub fn start_window_monitor(app: AppHandle) {
                         // Re-verify game state immediately before reveal (also recovers from Win+D)
                         let pre_show_game = detect_game_input_state(
                             settings.game_auto_click_through,
-                            cursor_moved,
+                            cursor_moved || cursor_moved_since_game_check,
                             &mut cursor_hidden_tracker,
+                            &mut game_detect_cache,
+                            now,
                         );
+                        cursor_moved_since_game_check = false;
                         cached_game_state = pre_show_game;
                         last_game_check = Some(now);
                         state
@@ -1151,16 +1432,25 @@ pub fn start_window_monitor(app: AppHandle) {
                         }
 
                         let _ = reposition_capsule_from_dock(&app, settings.dock_position);
+                        cached_monitor_scale = window.scale_factor().unwrap_or(cached_monitor_scale);
                         show_capsule_no_activate(hwnd);
                         state.is_revealed.store(true, Ordering::Relaxed);
                         emit_visibility_to_capsule(&app, true);
                     }
-                    let sleep_ms = if cursor_in_hwnd || dragging_from_capsule {
+                    let cursor_idle =
+                        now.duration_since(last_cursor_move_at) >= Duration::from_secs(1);
+                    let sleep_ms = if cursor_in_hwnd
+                        || dragging_from_capsule
+                        || ole_drag_active
+                        || external_drag_for_shelf
+                    {
                         16
+                    } else if cursor_idle && !cached_game_state.auto_click_through {
+                        110
                     } else if settings.click_through_key == ClickThroughKey::None
                         && !settings.game_auto_click_through
                     {
-                        65
+                        75
                     } else {
                         55
                     };
@@ -1207,31 +1497,18 @@ pub fn start_window_monitor(app: AppHandle) {
                     !cached_game_state.block_edge_hot_zone && cached_hot_zone_wa.is_some();
                 let freshly_entered_hot_zone = in_hot_zone && !prev_in_hot_zone;
                 prev_in_hot_zone = in_hot_zone;
-
-                // Keep-open check uses exact visible UI hit rects (+16px hover grace), never
-                // the bloated 388x444/480/652 transparent window bounding box.
-                let cursor_in_ui_hover = if hit_rects_ready {
-                    win_origin
-                        .map(|(ox, oy)| {
-                            is_point_in_hit_rects_screen(
-                                pt.x,
-                                pt.y,
-                                ox,
-                                oy,
-                                win_scale,
-                                &hit_rects_snapshot,
-                                16.0,
-                            )
-                        })
+                let in_reveal_grace = revealed_and_visible
+                    && hiding_started_at.is_none()
+                    && revealed_at
+                        .map(|t| now.duration_since(t) < Duration::from_millis(650))
                         .unwrap_or(false)
-                } else {
-                    let window_pad = (18.0 * cached_monitor_scale.max(0.5)).round() as i32;
-                    is_cursor_in_window(pt, hwnd, window_pad)
-                };
+                    && cursor_in_hwnd;
                 let in_capsule = !cached_game_state.block_edge_hot_zone
                     && revealed_and_visible
-                    && hiding_started_at.is_none()
-                    && (cursor_in_ui_hover || dragging_from_capsule);
+                    && (cursor_in_ui_hover
+                        || dragging_from_capsule
+                        || ole_drag_active
+                        || in_reveal_grace);
 
                 let should_show = pop_active || in_hot_zone || in_capsule;
 
@@ -1239,6 +1516,7 @@ pub fn start_window_monitor(app: AppHandle) {
                     leave_started_at = None;
                     if hiding_started_at.take().is_some() {
                         state.is_revealed.store(true, Ordering::Relaxed);
+                        revealed_at = Some(now);
                         show_capsule_no_activate(hwnd);
                         emit_visibility_to_capsule(&app, true);
                     } else if !currently_revealed || !os_visible {
@@ -1247,9 +1525,12 @@ pub fn start_window_monitor(app: AppHandle) {
                         // 2) Start click-through before `SWP_SHOWWINDOW` so newly revealed frames never steal clicks.
                         let pre_show_game = detect_game_input_state(
                             settings.game_auto_click_through,
-                            cursor_moved,
+                            cursor_moved || cursor_moved_since_game_check,
                             &mut cursor_hidden_tracker,
+                            &mut game_detect_cache,
+                            now,
                         );
+                        cursor_moved_since_game_check = false;
                         cached_game_state = pre_show_game;
                         last_game_check = Some(now);
                         state
@@ -1283,6 +1564,7 @@ pub fn start_window_monitor(app: AppHandle) {
                         }
                         show_capsule_no_activate(hwnd);
                         state.is_revealed.store(true, Ordering::Relaxed);
+                        revealed_at = Some(now);
                         emit_visibility_to_capsule(&app, true);
                     } else if freshly_entered_hot_zone {
                         // If another topmost popup buried the revealed capsule, re-promote it on edge touch.
@@ -1293,9 +1575,11 @@ pub fn start_window_monitor(app: AppHandle) {
                         // Reconcile immediately if Windows already hid/minimized the capsule (e.g. Win+D).
                         sync_os_ct(true);
                         state.is_revealed.store(false, Ordering::Relaxed);
-                        crate::visualizer::set_capsule_visible(false);
+                        emit_visibility_to_capsule(&app, false);
                         hiding_started_at = None;
                         leave_started_at = None;
+                        revealed_at = None;
+                        prev_cursor_on_visible_ui = false;
                     } else if let Some(hiding_since) = hiding_started_at {
                         sync_os_ct(true);
                         // Allow 390ms for the viscous meniscus coalesce + suck-in animation to finish cleanly
@@ -1305,6 +1589,8 @@ pub fn start_window_monitor(app: AppHandle) {
                             crate::visualizer::set_capsule_visible(false);
                             hiding_started_at = None;
                             leave_started_at = None;
+                            revealed_at = None;
+                            prev_cursor_on_visible_ui = false;
                         }
                     } else {
                         let started = leave_started_at.get_or_insert(now);
@@ -1314,12 +1600,18 @@ pub fn start_window_monitor(app: AppHandle) {
                             let _ = app.emit_to("capsule", "capsule-visibility-changed", false);
                             hiding_started_at = Some(now);
                             leave_started_at = None;
+                            prev_cursor_on_visible_ui = false;
                         }
                     }
                 }
 
-                let sleep_ms = if (currently_revealed && (cursor_in_hwnd || dragging_from_capsule))
+                let sleep_ms = if (currently_revealed
+                    && (cursor_in_hwnd
+                        || dragging_from_capsule
+                        || ole_drag_active
+                        || external_drag_for_shelf))
                     || (should_show && !currently_revealed)
+                    || (external_drag_for_shelf && cached_near_edge)
                 {
                     16
                 } else if currently_revealed
@@ -1330,6 +1622,8 @@ pub fn start_window_monitor(app: AppHandle) {
                     32
                 } else if cached_near_edge && !cached_game_state.block_edge_hot_zone {
                     24
+                } else if !cursor_moved {
+                    120
                 } else {
                     55
                 };
@@ -1347,30 +1641,50 @@ pub fn get_capsule_visibility(app: AppHandle) -> Result<bool, String> {
     Ok(true)
 }
 
+/// Lazily creates the Settings WebView window on demand so Capsule_P runs with
+/// only a single WebView2 process at idle (~60-120MB RAM saved).
+pub fn ensure_and_show_settings_window(app: &AppHandle) -> Result<(), String> {
+    let window = if let Some(existing) = app.get_webview_window("settings") {
+        existing
+    } else {
+        WebviewWindowBuilder::new(
+            app,
+            "settings",
+            WebviewUrl::App("index.html#settings".into()),
+        )
+        .title("Capsule_P Settings")
+        .inner_size(720.0, 640.0)
+        .center()
+        .visible(true)
+        .build()
+        .map_err(|e| format!("Failed to create settings window: {e}"))?
+    };
+
+    window.show().map_err(|e| e.to_string())?;
+    window.unminimize().map_err(|e| e.to_string())?;
+    #[cfg(target_os = "windows")]
+    if let Ok(raw_hwnd) = window.hwnd() {
+        let hwnd = HWND(raw_hwnd.0);
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        }
+    }
+    let _ = window.set_focus();
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn open_settings_window(app: AppHandle) -> Result<(), String> {
-    if let Some(window) = app.get_webview_window("settings") {
-        window.show().map_err(|e| e.to_string())?;
-        window.unminimize().map_err(|e| e.to_string())?;
-        #[cfg(target_os = "windows")]
-        if let Ok(raw_hwnd) = window.hwnd() {
-            let hwnd = HWND(raw_hwnd.0);
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-                let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-                let _ = SetForegroundWindow(hwnd);
-                let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-            }
-        }
-        let _ = window.set_focus();
-    }
-    Ok(())
+    ensure_and_show_settings_window(&app)
 }
 
 #[tauri::command]
 pub async fn close_settings_window(app: AppHandle) -> Result<(), String> {
     if let Some(window) = app.get_webview_window("settings") {
-        window.hide().map_err(|e| e.to_string())?;
+        window.close().map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -1387,7 +1701,7 @@ pub async fn set_capsule_click_through(app: AppHandle, ignore: bool) -> Result<(
         if effective {
             #[cfg(target_os = "windows")]
             if let Ok(raw_hwnd) = window.hwnd() {
-                set_capsule_click_through_win32(&app, &window, HWND(raw_hwnd.0), true);
+                set_capsule_click_through_win32(&app, HWND(raw_hwnd.0), true);
             }
             #[cfg(not(target_os = "windows"))]
             let _ = window.set_ignore_cursor_events(true);
@@ -1423,6 +1737,9 @@ pub fn update_capsule_hit_rects(app: AppHandle, rects: Vec<LogicalRect>) -> Resu
             })
             .take(16)
             .collect();
+        if filtered.is_empty() {
+            return Ok(());
+        }
         if let Ok(mut guard) = state.hit_rects.lock() {
             *guard = filtered;
         }
@@ -1494,7 +1811,7 @@ pub async fn toggle_capsule_visibility(app: AppHandle) -> Result<bool, String> {
             #[cfg(target_os = "windows")]
             if let Ok(raw_hwnd) = window.hwnd() {
                 let hwnd = HWND(raw_hwnd.0);
-                set_capsule_click_through_win32(&app, &window, hwnd, true);
+                set_capsule_click_through_win32(&app, hwnd, true);
                 state.os_click_through_active.store(true, Ordering::Relaxed);
                 hide_capsule_window(hwnd);
             }
@@ -1944,5 +2261,97 @@ mod tests {
         assert!(compute_effective_os_click_through(
             true, true, false, true, true
         ));
+    }
+
+    #[test]
+    fn interactive_hit_pad_uses_hysteresis_and_empty_rects_fall_back_safely() {
+        assert_eq!(compute_interactive_hit_pad(false), 6.0);
+        assert_eq!(compute_interactive_hit_pad(true), 18.0);
+
+        let compact_pill = vec![LogicalRect {
+            x: 58.0,
+            y: 14.0,
+            width: 272.0,
+            height: 48.0,
+        }];
+
+        // Cursor at y=10 (4px above pill top=14): hits entering pad=6.0 so top-edge -> capsule is seamless
+        assert!(is_cursor_in_hit_rects_or_fallback(
+            960,
+            10,
+            Some((766, 0)),
+            1.0,
+            true,
+            &compact_pill,
+            compute_interactive_hit_pad(false),
+            true,
+        ));
+
+        // Cursor drifts to y=76 (14px below pill bottom=62): misses enter pad=6.0, stays interactive on hold pad=18.0
+        assert!(!is_cursor_in_hit_rects_or_fallback(
+            960,
+            76,
+            Some((766, 0)),
+            1.0,
+            true,
+            &compact_pill,
+            compute_interactive_hit_pad(false),
+            true,
+        ));
+        assert!(is_cursor_in_hit_rects_or_fallback(
+            960,
+            76,
+            Some((766, 0)),
+            1.0,
+            true,
+            &compact_pill,
+            compute_interactive_hit_pad(true),
+            true,
+        ));
+
+        // Transiently empty hit_rects while revealed falls back to window check instead of dropping hover
+        assert!(is_cursor_in_hit_rects_or_fallback(
+            960,
+            38,
+            Some((766, 0)),
+            1.0,
+            true,
+            &[],
+            20.0,
+            true,
+        ));
+        assert!(!is_cursor_in_hit_rects_or_fallback(
+            960,
+            38,
+            Some((766, 0)),
+            1.0,
+            true,
+            &[],
+            20.0,
+            false,
+        ));
+
+        // External drag for Drop Shelf widens hit pad so top-edge approaches clear WS_EX_TRANSPARENT
+        assert_eq!(compute_interactive_hit_pad_for_drag(false, false), 6.0);
+        assert_eq!(compute_interactive_hit_pad_for_drag(true, false), 18.0);
+        assert_eq!(compute_interactive_hit_pad_for_drag(false, true), 26.0);
+        assert_eq!(compute_interactive_hit_pad_for_drag(true, true), 26.0);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn capsule_ex_style_preserves_noactivate_layered_and_toggles_only_transparent() {
+        let initial: i32 = 0x0000_0008; // WS_EX_TOPMOST
+        let click_through = compute_capsule_ex_style(initial, true);
+        assert_ne!(click_through & (WS_EX_NOACTIVATE.0 as i32), 0);
+        assert_ne!(click_through & (WS_EX_LAYERED.0 as i32), 0);
+        assert_ne!(click_through & (WS_EX_TRANSPARENT.0 as i32), 0);
+        assert_ne!(click_through & initial, 0);
+
+        let interactive = compute_capsule_ex_style(click_through, false);
+        assert_ne!(interactive & (WS_EX_NOACTIVATE.0 as i32), 0);
+        assert_ne!(interactive & (WS_EX_LAYERED.0 as i32), 0);
+        assert_eq!(interactive & (WS_EX_TRANSPARENT.0 as i32), 0);
+        assert_ne!(interactive & initial, 0);
     }
 }

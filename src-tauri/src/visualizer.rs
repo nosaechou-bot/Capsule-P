@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock, RwLock};
 
+use base64::Engine as _;
 use tauri::Emitter;
 
 use crate::models::SpectrumFrame;
@@ -28,7 +29,7 @@ use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
 #[cfg(target_os = "windows")]
 use crate::com_guard::ComGuard;
 
-const EVENT_SPECTRUM_FRAME: &str = "visualizer:spectrum-frame";
+const EVENT_SPECTRUM_COMPACT: &str = "visualizer:spectrum-compact";
 
 const NUM_BARS: usize = 16;
 const NUM_WAVE_SAMPLES: usize = 48;
@@ -98,6 +99,26 @@ fn spectrum_lock() -> &'static RwLock<SpectrumFrame> {
     LATEST_SPECTRUM.get_or_init(|| RwLock::new(zero_frame()))
 }
 
+/// Encodes a `SpectrumFrame` into a compact fixed-size binary buffer (18 bytes without wave,
+/// 66 bytes with 48-sample Pulse waveform) to cut 24fps IPC JSON serialization overhead by ~15x.
+fn encode_compact_spectrum(frame: &SpectrumFrame, include_wave: bool) -> String {
+    let mut buf = [0u8; 2 + NUM_BARS + NUM_WAVE_SAMPLES];
+    buf[0] = if include_wave { 1 } else { 0 };
+    buf[1] = (frame.bass_energy.clamp(0.0, 1.0) * 255.0).round() as u8;
+    for (i, &v) in frame.bars.iter().take(NUM_BARS).enumerate() {
+        buf[2 + i] = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    }
+    let len = if include_wave {
+        for (i, &v) in frame.wave.iter().take(NUM_WAVE_SAMPLES).enumerate() {
+            buf[2 + NUM_BARS + i] = ((v.clamp(-1.0, 1.0) + 1.0) * 127.5).round() as u8;
+        }
+        2 + NUM_BARS + NUM_WAVE_SAMPLES
+    } else {
+        2 + NUM_BARS
+    };
+    base64::engine::general_purpose::STANDARD.encode(&buf[..len])
+}
+
 fn emit_spectrum(app: &tauri::AppHandle, frame: &SpectrumFrame) {
     if let Ok(mut guard) = spectrum_lock().write() {
         if guard.bars.len() == frame.bars.len() {
@@ -114,7 +135,8 @@ fn emit_spectrum(app: &tauri::AppHandle, frame: &SpectrumFrame) {
         }
         guard.bass_energy = frame.bass_energy;
     }
-    let _ = app.emit_to("capsule", EVENT_SPECTRUM_FRAME, frame);
+    let compact = encode_compact_spectrum(frame, false);
+    let _ = app.emit_to("capsule", EVENT_SPECTRUM_COMPACT, compact);
 }
 
 #[cfg(target_os = "windows")]
@@ -372,7 +394,7 @@ impl SpectrumAnalyzer {
 
     /// Computes spectrum into the pre-allocated `self.output_frame` with zero heap allocations.
     /// Returns `true` if any output value changed compared to the previous frame.
-    fn compute(&mut self, samples: &[f32; FFT_SIZE], sample_rate: u32) -> bool {
+    fn compute(&mut self, samples: &[f32; FFT_SIZE], sample_rate: u32, include_wave: bool) -> bool {
         self.update_band_bins(sample_rate);
 
         for i in 0..FFT_SIZE {
@@ -419,23 +441,28 @@ impl SpectrumAnalyzer {
         self.prev_bass = next_bass;
         self.output_frame.bass_energy = next_bass;
 
-        let wave_window = NUM_WAVE_SAMPLES * 8;
-        let start = FFT_SIZE.saturating_sub(wave_window);
-        for i in 0..NUM_WAVE_SAMPLES {
-            let chunk_start = start + i * 8;
-            let mut avg = 0.0f32;
-            for j in 0..8 {
-                avg += samples[chunk_start + j];
+        if include_wave {
+            let wave_window = NUM_WAVE_SAMPLES * 8;
+            let start = FFT_SIZE.saturating_sub(wave_window);
+            for i in 0..NUM_WAVE_SAMPLES {
+                let chunk_start = start + i * 8;
+                let mut avg = 0.0f32;
+                for j in 0..8 {
+                    avg += samples[chunk_start + j];
+                }
+                let raw = ((avg * 0.125) * 1.4).clamp(-1.0, 1.0);
+                let prev = self.prev_wave[i];
+                let smoothed = prev * 0.35 + raw * 0.65;
+                let clean = if smoothed.abs() < 0.003 { 0.0 } else { smoothed };
+                if (clean - prev).abs() > 0.006 || (clean == 0.0 && prev != 0.0) {
+                    changed = true;
+                }
+                self.prev_wave[i] = clean;
+                self.output_frame.wave[i] = clean;
             }
-            let raw = ((avg * 0.125) * 1.4).clamp(-1.0, 1.0);
-            let prev = self.prev_wave[i];
-            let smoothed = prev * 0.35 + raw * 0.65;
-            let clean = if smoothed.abs() < 0.003 { 0.0 } else { smoothed };
-            if (clean - prev).abs() > 0.006 || (clean == 0.0 && prev != 0.0) {
-                changed = true;
-            }
-            self.prev_wave[i] = clean;
-            self.output_frame.wave[i] = clean;
+        } else if self.prev_wave.iter().any(|&w| w != 0.0) {
+            self.prev_wave.fill(0.0);
+            self.output_frame.wave.fill(0.0);
         }
 
         changed
@@ -445,10 +472,10 @@ impl SpectrumAnalyzer {
         &self.output_frame
     }
 
-    fn is_zero(&self) -> bool {
+    fn is_zero(&self, include_wave: bool) -> bool {
         self.prev_bass == 0.0
             && self.prev_bars.iter().all(|&b| b == 0.0)
-            && self.prev_wave.iter().all(|&w| w == 0.0)
+            && (!include_wave || self.prev_wave.iter().all(|&w| w == 0.0))
     }
 
     fn reset(&mut self) {
@@ -499,7 +526,7 @@ fn run_capture_session(
 
         let result: windows::core::Result<()> = loop {
             if !should_capture() {
-                if !emitted_idle_zero || !analyzer.is_zero() {
+                if !emitted_idle_zero || !analyzer.is_zero(false) {
                     analyzer.reset();
                     emit_spectrum(app, analyzer.frame());
                 }
@@ -553,7 +580,7 @@ fn run_capture_session(
                 }
             }
 
-            let is_silent_idle = empty_ticks >= SILENCE_SLEEP_TICKS && analyzer.is_zero();
+            let is_silent_idle = empty_ticks >= SILENCE_SLEEP_TICKS && analyzer.is_zero(false);
             if is_silent_idle {
                 if !emitted_idle_zero {
                     analyzer.reset();
@@ -562,8 +589,8 @@ fn run_capture_session(
                 }
             } else {
                 ring.copy_latest(&mut fft_input);
-                let changed = analyzer.compute(&fft_input, fmt.sample_rate);
-                if analyzer.is_zero() {
+                let changed = analyzer.compute(&fft_input, fmt.sample_rate, false);
+                if analyzer.is_zero(false) {
                     if !emitted_idle_zero {
                         emit_spectrum(app, analyzer.frame());
                         emitted_idle_zero = true;

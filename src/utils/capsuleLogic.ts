@@ -53,6 +53,21 @@ export function dockFlexAlign(dock: DockPosition): string {
   }
 }
 
+export function dockStackCrossAlign(
+  dock: DockPosition,
+): "items-start" | "items-center" | "items-end" {
+  switch (dock) {
+    case "top-left":
+    case "bottom-left":
+      return "items-start";
+    case "top-right":
+    case "bottom-right":
+      return "items-end";
+    case "top-center":
+      return "items-center";
+  }
+}
+
 // ============================================================================
 // Sleep Timer State Machine (Backend-Backed + Preset Preservation)
 // ============================================================================
@@ -163,9 +178,9 @@ export interface PomodoroState {
   isBreak: boolean;
 }
 
-export function createInitialPomodoro(): PomodoroState {
+export function createInitialPomodoro(workSecs = POMODORO_WORK_SECS): PomodoroState {
   return {
-    secondsLeft: POMODORO_WORK_SECS,
+    secondsLeft: Math.max(60, Math.round(workSecs)),
     running: false,
     isBreak: false,
   };
@@ -175,16 +190,20 @@ export function togglePomodoro(state: PomodoroState): PomodoroState {
   return { ...state, running: !state.running };
 }
 
-export function resetPomodoro(): PomodoroState {
-  return createInitialPomodoro();
+export function resetPomodoro(workSecs = POMODORO_WORK_SECS): PomodoroState {
+  return createInitialPomodoro(workSecs);
 }
 
-export function tickPomodoro(state: PomodoroState): PomodoroState {
+export function tickPomodoro(
+  state: PomodoroState,
+  workSecs = POMODORO_WORK_SECS,
+  breakSecs = POMODORO_BREAK_SECS,
+): PomodoroState {
   if (!state.running) return state;
   if (state.secondsLeft <= 1) {
     const nextBreak = !state.isBreak;
     return {
-      secondsLeft: nextBreak ? POMODORO_BREAK_SECS : POMODORO_WORK_SECS,
+      secondsLeft: Math.max(60, Math.round(nextBreak ? breakSecs : workSecs)),
       running: false,
       isBreak: nextBreak,
     };
@@ -204,6 +223,7 @@ export interface ExpandedCapsuleHeightParams {
   sessionCount: number;
   hasSleepStatus: boolean;
   hudWidget: MicroHudWidget;
+  hasHardwareMonitor?: boolean;
 }
 
 export const CAPSULE_EXPANDED_MIN_HEIGHT = 160;
@@ -217,9 +237,15 @@ export const CAPSULE_EXPANDED_PADDING_Y = 24; // p-3 (12px top + 12px bottom)
 export function computeExpandedCapsuleHeight(
   params: ExpandedCapsuleHeightParams,
 ): number {
-  const { expandedTab, sessionCount, hasSleepStatus, hudWidget } = params;
+  const {
+    expandedTab,
+    sessionCount,
+    hasSleepStatus,
+    hudWidget,
+    hasHardwareMonitor = false,
+  } = params;
   if (expandedTab === "music") {
-    return 208;
+    return hasHardwareMonitor ? 284 : 208;
   }
   if (expandedTab === "hud") {
     switch (hudWidget) {
@@ -241,9 +267,10 @@ export function computeExpandedCapsuleHeight(
       ? 6 + Math.min(144, 4 + safeSessions * 24 + Math.max(0, safeSessions - 1) * 4)
       : 0;
   const sleepStatusH = hasSleepStatus ? 21 : 0;
+  // Base 224 accounts for Option 1 Apple Control Center 38px Mixer/EQ micro-tiles (+12px over legacy 26px pills)
   return Math.max(
     CAPSULE_EXPANDED_MIN_HEIGHT,
-    Math.min(CAPSULE_EXPANDED_MAX_HEIGHT, 212 + sessionsBlockH + sleepStatusH),
+    Math.min(CAPSULE_EXPANDED_MAX_HEIGHT, 224 + sessionsBlockH + sleepStatusH),
   );
 }
 
@@ -254,6 +281,10 @@ export interface CapsuleWindowSizeParams {
   hasVolumeToast: boolean;
   visibilityMode: VisibilityMode;
   dockPosition?: DockPosition;
+  hasDropShelf?: boolean;
+  weeklyRecapOpen?: boolean;
+  hasMiniRpg?: boolean;
+  hasCompactHardwareRings?: boolean;
 }
 
 export function computeCapsuleWindowSize(
@@ -266,69 +297,110 @@ export function computeCapsuleWindowSize(
     hasVolumeToast,
     visibilityMode,
     dockPosition,
+    hasDropShelf = false,
+    weeklyRecapOpen = false,
+    hasMiniRpg = false,
+    hasCompactHardwareRings = false,
   } = params;
 
   const isEdgeAutohide = visibilityMode === "edge-autohide";
   const isBottomDock = dockPosition ? isBottomEdgeDockPosition(dockPosition) : false;
   // Max SourceMenuPopover height (~192px) + 8px gap + 36px shadow + 16px anchor padding = 252px beyond capsule body:
   // - compact (48px): 48 + 252 = 300 -> 304
-  // - music / hud (<=208px): 208 + 252 = 460 -> 464
+  // - music / hud (<=208px): 208 + 252 = 460 -> 464 (+76 when ExpandedCgrStrip is visible)
   // - mixer (<=396px): 396 + 252 = 648 -> 652
+  const expandedHwExtraH =
+    effectiveMode === "expanded" &&
+    expandedTab === "music" &&
+    hasCompactHardwareRings
+      ? 76
+      : 0;
   const compactPopoverH = 304;
-  const expandedPopoverH = expandedTab === "mixer" ? 652 : 464;
+  const expandedPopoverH =
+    expandedTab === "mixer" ? 652 : 464 + expandedHwExtraH;
+
+  const extraAttachmentH =
+    (hasDropShelf ? 68 : 0) +
+    (hasMiniRpg ? 224 : 0);
+  const recapMinH = weeklyRecapOpen
+    ? effectiveMode === "expanded"
+      ? expandedTab === "mixer"
+        ? 796
+        : 608
+      : effectiveMode === "compact"
+        ? 448
+        : 0
+    : 0;
+
+  const applyAttachments = (base: { width: number; height: number }) => {
+    const isCapsuleLike = effectiveMode === "compact" || effectiveMode === "expanded";
+    if (!isCapsuleLike) return base;
+    const minW =
+      hasDropShelf || hasCompactHardwareRings || hasMiniRpg || weeklyRecapOpen
+        ? 412
+        : base.width;
+    const minH = Math.max(base.height + extraAttachmentH, recapMinH);
+    return {
+      width: Math.max(base.width, minW),
+      height: minH,
+    };
+  };
 
   if (
     isEdgeAutohide &&
-    (effectiveMode === "compact" ||
-      effectiveMode === "expanded" ||
-      effectiveMode === "pulse")
+    (effectiveMode === "compact" || effectiveMode === "expanded")
   ) {
     // Bottom-docked edge-autohide pre-allocates 480px height so opening the upward
     // source menu (compact/music/hud) or switching tabs never moves the window's top Y;
     // only tall mixer + source menu grows above 480px so the popover is never clipped.
     if (isBottomDock) {
-      if (effectiveMode === "expanded" && expandedTab === "mixer" && sourceMenuOpen) {
-        return { width: 388, height: expandedPopoverH };
+      if (
+        effectiveMode === "expanded" &&
+        sourceMenuOpen &&
+        (expandedTab === "mixer" || expandedHwExtraH > 0)
+      ) {
+        return applyAttachments({ width: 388, height: expandedPopoverH });
       }
-      return { width: 388, height: 480 };
+      return applyAttachments({ width: 388, height: 480 });
     }
     if (effectiveMode === "expanded") {
-      if (sourceMenuOpen) return { width: 388, height: expandedPopoverH };
-      if (expandedTab === "mixer" && hasVolumeToast) return { width: 388, height: 476 };
+      if (sourceMenuOpen) return applyAttachments({ width: 388, height: expandedPopoverH });
+      if (expandedTab === "mixer" && hasVolumeToast) {
+        return applyAttachments({ width: 388, height: 476 });
+      }
     }
-    return {
+    return applyAttachments({
       width: 388,
       height: 444,
-    };
+    });
   }
 
   switch (effectiveMode) {
     case "compact":
-      return {
+      return applyAttachments({
         width: 388,
         height: sourceMenuOpen ? compactPopoverH : hasVolumeToast ? 120 : 96,
-      };
+      });
     case "expanded":
-      if (sourceMenuOpen) return { width: 388, height: expandedPopoverH };
+      if (sourceMenuOpen) return applyAttachments({ width: 388, height: expandedPopoverH });
       if (expandedTab === "mixer") {
         // CAPSULE_EXPANDED_MAX_HEIGHT (396) + vertical rootPaddingStyle (48) = 444
-        return { width: 388, height: hasVolumeToast ? 476 : 444 };
+        return applyAttachments({ width: 388, height: hasVolumeToast ? 476 : 444 });
       }
-      return { width: 388, height: hasVolumeToast ? 290 : 260 };
-    case "strip":
-      return { width: 256, height: hasVolumeToast ? 116 : 56 };
-    case "pulse":
-      return { width: 364, height: hasVolumeToast ? 152 : 104 };
+      return applyAttachments({
+        width: 388,
+        height: (hasVolumeToast ? 290 : 260) + expandedHwExtraH,
+      });
     case "waterdrop":
       return { width: 228, height: 148 };
   }
 }
 
 export function computeVolumeToastHorizontalAlign(
-  effectiveMode: DisplayMode,
+  _effectiveMode: DisplayMode,
   dockPosition: DockPosition,
 ): "left" | "center" | "right" {
-  if (effectiveMode === "strip" || dockPosition === "top-center") {
+  if (dockPosition === "top-center") {
     return "center";
   }
   if (dockPosition === "top-left" || dockPosition === "bottom-left") {
@@ -337,15 +409,26 @@ export function computeVolumeToastHorizontalAlign(
   return "right";
 }
 
-export function computeEqBarScales(bars: number[], count: number): number[] {
-  const safeCount = Number.isFinite(count) ? Math.floor(count) : 0;
-  if (safeCount <= 0) return [];
+/**
+ * Zero-allocation variant of `computeEqBarScales` writing directly into caller-owned
+ * `Float32Array` scratch/output buffers for smooth rAF EQ animation.
+ */
+export function computeEqBarScalesInto(
+  bars: readonly number[],
+  count: number,
+  pooledBuf: Float32Array,
+  outBuf: Float32Array,
+): Float32Array {
+  const safeCount = Number.isFinite(count)
+    ? Math.max(0, Math.min(Math.floor(count), pooledBuf.length, outBuf.length))
+    : 0;
+  if (safeCount <= 0) return outBuf;
   if (!Array.isArray(bars) || bars.length === 0) {
-    return Array<number>(safeCount).fill(0.08);
+    outBuf.fill(0.08, 0, safeCount);
+    return outBuf;
   }
 
   const len = bars.length;
-  const pooled = new Array<number>(safeCount);
   let sensSum = 0;
 
   for (let i = 0; i < safeCount; i++) {
@@ -362,24 +445,37 @@ export function computeEqBarScales(bars: number[], count: number): number[] {
     const bucketMean = bucketSum / (end - start);
     const blended = bucketMax * 0.65 + bucketMean * 0.35;
     const sens = Math.pow(blended, 0.72);
-    pooled[i] = sens;
+    pooledBuf[i] = sens;
     sensSum += sens;
   }
 
   const mean = sensSum / safeCount;
   if (mean <= 0.0001) {
-    return Array<number>(safeCount).fill(0.08);
+    outBuf.fill(0.08, 0, safeCount);
+    return outBuf;
   }
 
   const contrastGain = 1.35 - 0.35 * mean;
-  const out = new Array<number>(safeCount);
   for (let i = 0; i < safeCount; i++) {
-    const contrasted = Math.max(0, mean + (pooled[i] - mean) * contrastGain);
+    const contrasted = Math.max(0, mean + (pooledBuf[i] - mean) * contrastGain);
     const compressed =
       contrasted <= 0.72
         ? contrasted
         : 0.72 + (0.24 * (contrasted - 0.72)) / (0.24 + (contrasted - 0.72));
-    out[i] = Math.max(0.08, Math.min(0.96, 0.08 + compressed * 0.92));
+    outBuf[i] = Math.max(0.08, Math.min(0.96, 0.08 + compressed * 0.92));
+  }
+  return outBuf;
+}
+
+export function computeEqBarScales(bars: number[], count: number): number[] {
+  const safeCount = Number.isFinite(count) ? Math.floor(count) : 0;
+  if (safeCount <= 0) return [];
+  const pooledBuf = new Float32Array(safeCount);
+  const outBuf = new Float32Array(safeCount);
+  computeEqBarScalesInto(bars, safeCount, pooledBuf, outBuf);
+  const out = new Array<number>(safeCount);
+  for (let i = 0; i < safeCount; i++) {
+    out[i] = outBuf[i];
   }
   return out;
 }
@@ -763,8 +859,10 @@ export interface PopoverGlassVisuals {
  * Resolves optical surface tokens for lightweight non-WebGL floating popovers
  * (SourceMenuPopover, Output Device menu, Volume Toast). Keeps opacity high
  * enough to prevent bright white desktop windows from washing out text, syncs
- * `effectiveInkMode` with the parent capsule, and caps sheen/spotlight intensity
- * so opening a popover never flashes overly bright.
+ * `effectiveInkMode` with the parent capsule, caps sheen/spotlight intensity,
+ * and uses tucked negative-spread elevation shadows (`embedded: true` uses an
+ * extra-compact footprint so menus inside an `overflow-hidden` capsule shell
+ * never get hard-clipped along the side edge).
  */
 export function resolvePopoverGlassVisuals(params: {
   theme: ThemeMode;
@@ -772,8 +870,9 @@ export function resolvePopoverGlassVisuals(params: {
   reducedTransparency: boolean;
   highContrast: boolean;
   dynamicRim?: string;
+  embedded?: boolean;
 }): PopoverGlassVisuals {
-  const { theme, inkMode, reducedTransparency, highContrast, dynamicRim } = params;
+  const { theme, inkMode, reducedTransparency, highContrast, dynamicRim, embedded = false } = params;
   const effectiveInkMode: InkMode = theme === "liquid-glass" ? inkMode : "light";
 
   if (theme === "spotify") {
@@ -782,7 +881,6 @@ export function resolvePopoverGlassVisuals(params: {
       background: reducedTransparency
         ? "rgba(14, 16, 15, 0.98)"
         : "linear-gradient(164deg, rgba(20, 23, 21, 0.94) 0%, rgba(10, 12, 11, 0.97) 100%)",
-      backdropFilter: reducedTransparency ? undefined : "blur(18px) saturate(160%)",
       boxShadow: highContrast
         ? "inset 0 0 0 1.5px #1DB954"
         : [
@@ -790,8 +888,9 @@ export function resolvePopoverGlassVisuals(params: {
             "inset 0 -1px 1px rgba(255, 255, 255, 0.10)",
             "inset 0 0 0 1px rgba(29, 185, 84, 0.30)",
           ].join(", "),
-      outerElevationShadow:
-        "0 14px 30px -6px rgba(0, 0, 0, 0.62), 0 0 18px -6px rgba(29, 185, 84, 0.24)",
+      outerElevationShadow: embedded
+        ? "0 5px 12px -4px rgba(0, 0, 0, 0.44), 0 1px 3px -1px rgba(0, 0, 0, 0.24)"
+        : "0 8px 18px -6px rgba(0, 0, 0, 0.44), 0 0 12px -5px rgba(29, 185, 84, 0.18)",
       sheenBackground:
         "radial-gradient(120% 90% at 15% 0%, rgba(255, 255, 255, 0.08) 0%, rgba(255, 255, 255, 0.02) 45%, transparent 75%)",
       spotlightBackground:
@@ -808,7 +907,6 @@ export function resolvePopoverGlassVisuals(params: {
       background: reducedTransparency
         ? "rgba(16, 18, 26, 0.98)"
         : "linear-gradient(164deg, rgba(22, 24, 34, 0.92) 0%, rgba(12, 14, 22, 0.96) 100%)",
-      backdropFilter: reducedTransparency ? undefined : "blur(18px) saturate(165%)",
       boxShadow: highContrast
         ? `inset 0 0 0 1.5px ${rim}`
         : [
@@ -816,8 +914,9 @@ export function resolvePopoverGlassVisuals(params: {
             "inset 0 -1px 1px rgba(255, 255, 255, 0.08)",
             "inset 0 0 0 0.75px rgba(255, 255, 255, 0.14)",
           ].join(", "),
-      outerElevationShadow:
-        "0 16px 36px -6px rgba(0, 0, 0, 0.50), 0 4px 14px -2px rgba(0, 0, 0, 0.32)",
+      outerElevationShadow: embedded
+        ? "0 5px 12px -4px rgba(0, 0, 0, 0.36), 0 1px 3px -1px rgba(0, 0, 0, 0.20)"
+        : "0 8px 18px -6px rgba(0, 0, 0, 0.38), 0 2px 6px -2px rgba(0, 0, 0, 0.20)",
       sheenBackground:
         "radial-gradient(120% 90% at 15% 0%, rgba(255, 255, 255, 0.08) 0%, rgba(255, 255, 255, 0.02) 45%, transparent 75%)",
       spotlightBackground:
@@ -834,8 +933,9 @@ export function resolvePopoverGlassVisuals(params: {
           effectiveInkMode: "dark",
           background: "rgba(236, 240, 248, 0.98)",
           boxShadow: "inset 0 0 0 1px rgba(15, 23, 42, 0.22)",
-          outerElevationShadow:
-            "0 14px 32px -6px rgba(15, 23, 42, 0.20), 0 4px 12px -2px rgba(15, 23, 42, 0.12)",
+          outerElevationShadow: embedded
+            ? "0 5px 12px -4px rgba(15, 23, 42, 0.14), 0 1px 3px -1px rgba(15, 23, 42, 0.08)"
+            : "0 8px 18px -6px rgba(15, 23, 42, 0.15), 0 2px 6px -2px rgba(15, 23, 42, 0.08)",
           sheenBackground: "none",
           spotlightBackground: "none",
           spotlightIdleOpacity: 0,
@@ -845,8 +945,9 @@ export function resolvePopoverGlassVisuals(params: {
           effectiveInkMode: "light",
           background: "rgba(14, 18, 28, 0.96)",
           boxShadow: "inset 0 0 0 1px rgba(255, 255, 255, 0.24)",
-          outerElevationShadow:
-            "0 16px 36px -6px rgba(0, 0, 0, 0.50), 0 4px 14px -2px rgba(0, 0, 0, 0.32)",
+          outerElevationShadow: embedded
+            ? "0 5px 12px -4px rgba(0, 0, 0, 0.34), 0 1px 3px -1px rgba(0, 0, 0, 0.20)"
+            : "0 8px 18px -6px rgba(0, 0, 0, 0.36), 0 2px 6px -2px rgba(0, 0, 0, 0.20)",
           sheenBackground: "none",
           spotlightBackground: "none",
           spotlightIdleOpacity: 0,
@@ -859,16 +960,16 @@ export function resolvePopoverGlassVisuals(params: {
     return {
       effectiveInkMode: "dark",
       background:
-        "linear-gradient(164deg, rgba(232, 237, 246, 0.90) 0%, rgba(220, 227, 239, 0.93) 100%)",
-      backdropFilter: "blur(18px) saturate(150%)",
+        "linear-gradient(164deg, rgba(232, 237, 246, 0.93) 0%, rgba(220, 227, 239, 0.96) 100%)",
       boxShadow: [
         "inset 0 1px 0.5px 0 rgba(255, 255, 255, 0.72)",
         "inset 0 -1px 0.5px 0 rgba(15, 23, 42, 0.09)",
         `inset 0 0 0 ${highContrast ? "1.5px" : "0.75px"} ${perimeter}`,
         "inset 0 0 14px 0 rgba(255, 255, 255, 0.12)",
       ].join(", "),
-      outerElevationShadow:
-        "0 14px 32px -6px rgba(15, 23, 42, 0.20), 0 4px 12px -2px rgba(15, 23, 42, 0.12)",
+      outerElevationShadow: embedded
+        ? "0 5px 12px -4px rgba(15, 23, 42, 0.14), 0 1px 3px -1px rgba(15, 23, 42, 0.08)"
+        : "0 8px 18px -6px rgba(15, 23, 42, 0.15), 0 2px 6px -2px rgba(15, 23, 42, 0.08)",
       sheenBackground:
         "radial-gradient(120% 90% at 15% 0%, rgba(255, 255, 255, 0.14) 0%, rgba(255, 255, 255, 0.03) 45%, transparent 75%)",
       spotlightBackground:
@@ -882,22 +983,78 @@ export function resolvePopoverGlassVisuals(params: {
   return {
     effectiveInkMode: "light",
     background:
-      "linear-gradient(164deg, rgba(20, 24, 34, 0.88) 0%, rgba(13, 16, 24, 0.92) 100%)",
-    backdropFilter: "blur(18px) saturate(165%)",
+      "linear-gradient(164deg, rgba(20, 24, 34, 0.92) 0%, rgba(13, 16, 24, 0.96) 100%)",
     boxShadow: [
       "inset 0 1px 0.5px 0 rgba(255, 255, 255, 0.34)",
       "inset 0 -1px 0.5px 0 rgba(255, 255, 255, 0.10)",
       `inset 0 0 0 ${highContrast ? "1.5px" : "0.75px"} ${perimeter}`,
       "inset 0 0 14px 0 rgba(255, 255, 255, 0.05)",
     ].join(", "),
-    outerElevationShadow:
-      "0 16px 36px -6px rgba(0, 0, 0, 0.48), 0 4px 14px -2px rgba(0, 0, 0, 0.30)",
+    outerElevationShadow: embedded
+      ? "0 5px 12px -4px rgba(0, 0, 0, 0.34), 0 1px 3px -1px rgba(0, 0, 0, 0.20)"
+      : "0 8px 18px -6px rgba(0, 0, 0, 0.34), 0 2px 6px -2px rgba(0, 0, 0, 0.18)",
     sheenBackground:
       "radial-gradient(120% 90% at 15% 0%, rgba(255, 255, 255, 0.08) 0%, rgba(255, 255, 255, 0.02) 45%, transparent 75%)",
     spotlightBackground:
       "radial-gradient(circle 145px at var(--mx) var(--my), rgba(255, 255, 255, 0.07), rgba(186, 230, 253, 0.02) 42%, transparent 72%)",
     spotlightIdleOpacity: 0,
     spotlightActiveOpacity: 0.85,
+  };
+}
+
+// ============================================================================
+// Marquee & Drop-Shelf Stable Layout Helpers (Zero Jitter / Zero Self-Trap)
+// ============================================================================
+
+/**
+ * Computes integer pixel horizontal overflow for `MarqueeText` from raw unpadded
+ * text width vs container width, with a 2px deadband so subpixel layout jitter
+ * never oscillates marquee scrolling on/off or restarts animations on 1px noise.
+ */
+export function computeMarqueeOverflowPx(
+  containerWidth: number,
+  rawTextWidth: number,
+  prevOverflowPx = 0,
+): number {
+  if (
+    !Number.isFinite(containerWidth) ||
+    !Number.isFinite(rawTextWidth) ||
+    containerWidth <= 0 ||
+    rawTextWidth <= 0
+  ) {
+    return 0;
+  }
+  const delta = Math.ceil(rawTextWidth - containerWidth);
+  if (delta <= 2) return 0;
+  if (prevOverflowPx > 0 && Math.abs(delta - prevOverflowPx) <= 2) {
+    return prevOverflowPx;
+  }
+  return delta;
+}
+
+export const DROP_SHELF_MAX_WIDTH_PX = 356;
+
+/**
+ * Evaluates whether Drop Shelf chips exceed the available horizontal shelf budget
+ * without reading back the shelf container's own `clientWidth` (which would shrink
+ * to the compact capsule width once `overflow-x: auto` collapses flex min-content).
+ */
+export function computeDropShelfOverflow(
+  trackWidth: number,
+  viewportWidth?: number,
+  maxShelfWidth = DROP_SHELF_MAX_WIDTH_PX,
+): { hasOverflow: boolean; budgetWidth: number } {
+  const safeMax = Number.isFinite(maxShelfWidth) && maxShelfWidth > 0
+    ? maxShelfWidth
+    : DROP_SHELF_MAX_WIDTH_PX;
+  const budgetWidth =
+    typeof viewportWidth === "number" && Number.isFinite(viewportWidth) && viewportWidth > 0
+      ? Math.min(safeMax, Math.max(240, Math.floor(viewportWidth - 52)))
+      : safeMax;
+  const safeTrack = Number.isFinite(trackWidth) ? Math.max(0, trackWidth) : 0;
+  return {
+    hasOverflow: safeTrack > budgetWidth + 1,
+    budgetWidth,
   };
 }
 
@@ -981,4 +1138,156 @@ export function areCapsuleHitRectsEqual(
   }
   return true;
 }
+
+// ============================================================================
+// Monotonic Media Timeline Extrapolation (Zero-Drift Browser Audio Support)
+// ============================================================================
+
+export interface MediaTimelineAnchor {
+  isPlaying: boolean;
+  positionSecs: number;
+  durationSecs: number;
+  playbackRate: number;
+  canSeek: boolean;
+  /** Local monotonic `performance.now()` timestamp (ms) when `positionSecs` was anchored. */
+  anchorNowMs: number;
+}
+
+export function sanitizePlaybackRate(rate?: number): number {
+  if (typeof rate === "number" && Number.isFinite(rate) && rate >= 0.25 && rate <= 4.0) {
+    return rate;
+  }
+  return 1.0;
+}
+
+/**
+ * True when an active media session has no finite duration (e.g., Twitch, YouTube Live,
+ * or web audio players that do not publish `MediaSession.setPositionState` duration).
+ */
+export function isLiveOrIndeterminateStream(input: {
+  durationSecs: number;
+  isPlaying: boolean;
+  title?: string;
+  sourceAppId?: string;
+}): boolean {
+  const hasMedia =
+    input.isPlaying ||
+    Boolean(input.title?.trim()) ||
+    Boolean(input.sourceAppId?.trim());
+  return hasMedia && (!Number.isFinite(input.durationSecs) || input.durationSecs <= 0);
+}
+
+/**
+ * Computes the real-time playback position from a monotonic anchor without accumulating
+ * `setInterval` drift or failing when browsers only emit static SMTC snapshots.
+ */
+export function computeExtrapolatedMediaPosition(
+  anchor: MediaTimelineAnchor,
+  nowMs: number,
+): number {
+  const basePos = Number.isFinite(anchor.positionSecs) ? Math.max(0, anchor.positionSecs) : 0;
+  const dur = Number.isFinite(anchor.durationSecs) ? Math.max(0, anchor.durationSecs) : 0;
+
+  if (!anchor.isPlaying) {
+    return dur > 0 ? Math.min(dur, basePos) : basePos;
+  }
+
+  const rate = sanitizePlaybackRate(anchor.playbackRate);
+  const elapsedSecs = Number.isFinite(nowMs) && Number.isFinite(anchor.anchorNowMs)
+    ? Math.max(0, (nowMs - anchor.anchorNowMs) / 1000)
+    : 0;
+  const next = basePos + elapsedSecs * rate;
+  return dur > 0 ? Math.min(dur, next) : next;
+}
+
+// ============================================================================
+// Compact Binary FFT Spectrum Decoder (65-byte u8 payload -> SpectrumFrame)
+// ============================================================================
+
+export interface DecodedSpectrumFrame {
+  bars: number[];
+  wave: number[];
+  bassEnergy: number;
+}
+
+const SHARED_EMPTY_WAVE_48: number[] = Object.freeze(
+  new Array<number>(48).fill(0),
+) as number[];
+
+const SPECTRUM_SCRATCH_BYTES = new Uint8Array(66);
+
+function decodeBase64IntoScratch(base64: string): number {
+  if (!base64 || typeof base64 !== "string") return 0;
+  try {
+    const bin = atob(base64);
+    const len = Math.min(bin.length, SPECTRUM_SCRATCH_BYTES.length);
+    for (let i = 0; i < len; i++) {
+      SPECTRUM_SCRATCH_BYTES[i] = bin.charCodeAt(i);
+    }
+    return len;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Zero-allocation decoder for hot 24fps IPC spectrum streams.
+ * Writes directly into `out.bars` (length 16) and `out.wave` (shared empty wave or `waveScratch` length 48).
+ * Returns `true` if `base64` decoded cleanly into `out`.
+ */
+export function decodeCompactSpectrumFrameInto(
+  base64: string,
+  out: DecodedSpectrumFrame,
+  waveScratch: number[],
+): boolean {
+  const len = decodeBase64IntoScratch(base64);
+  if (len < 18) return false;
+
+  const flags = SPECTRUM_SCRATCH_BYTES[0];
+  out.bassEnergy = SPECTRUM_SCRATCH_BYTES[1] / 255;
+  const bars = out.bars;
+  for (let i = 0; i < 16; i++) {
+    bars[i] = SPECTRUM_SCRATCH_BYTES[2 + i] / 255;
+  }
+
+  if ((flags & 1) !== 0 && len >= 66) {
+    for (let i = 0; i < 48; i++) {
+      waveScratch[i] = SPECTRUM_SCRATCH_BYTES[18 + i] / 127.5 - 1;
+    }
+    out.wave = waveScratch;
+  } else {
+    out.wave = SHARED_EMPTY_WAVE_48;
+  }
+  return true;
+}
+
+/**
+ * Decodes a compact base64-encoded binary spectrum frame:
+ * - byte 0: flags (bit 0 = has 48-sample waveform)
+ * - byte 1: bassEnergy quantized to 0..255
+ * - bytes 2..18: 16 EQ bars quantized to 0..255
+ * - bytes 18..66 (optional): 48 signed waveform samples mapped [-1, 1] -> 0..255
+ */
+export function decodeCompactSpectrumFrame(base64: string): DecodedSpectrumFrame | null {
+  const len = decodeBase64IntoScratch(base64);
+  if (len < 18) return null;
+
+  const flags = SPECTRUM_SCRATCH_BYTES[0];
+  const bassEnergy = SPECTRUM_SCRATCH_BYTES[1] / 255;
+  const bars = new Array<number>(16);
+  for (let i = 0; i < 16; i++) {
+    bars[i] = SPECTRUM_SCRATCH_BYTES[2 + i] / 255;
+  }
+
+  let wave: number[] = SHARED_EMPTY_WAVE_48;
+  if ((flags & 1) !== 0 && len >= 66) {
+    wave = new Array<number>(48);
+    for (let i = 0; i < 48; i++) {
+      wave[i] = SPECTRUM_SCRATCH_BYTES[18 + i] / 127.5 - 1;
+    }
+  }
+
+  return { bars, wave, bassEnergy };
+}
+
 

@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Download, ExternalLink, RefreshCw, RotateCcw } from "lucide-react";
-import { LiquidGlassButton } from "../LiquidGlassSurface";
 import { AppSettings } from "../../types/ipc";
 import { LANGUAGE_OPTIONS, useI18n } from "../../i18n";
 import {
@@ -10,6 +9,7 @@ import {
 } from "../../utils/updater";
 import {
   SettingRow,
+  SettingsButton,
   SettingsCard,
   SettingsSectionHeader,
   ToggleSwitch,
@@ -67,6 +67,7 @@ export function SystemTab({
       await invoke("download_and_install_update", {
         url: updateResult.downloadUrl,
         fileName: updateResult.assetName,
+        expectedSha256: updateResult.sha256,
       });
     } catch {
       setUpdateError(t.system.updateCheckFailed);
@@ -84,7 +85,7 @@ export function SystemTab({
   return (
     <>
       <header>
-        <h1 className="text-lg font-semibold tracking-tight text-white">
+        <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[#FAFBFF]">
           {t.system.title}
         </h1>
       </header>
@@ -94,7 +95,7 @@ export function SystemTab({
           title={t.system.languageTitle}
           description={t.system.languageDesc}
         >
-          <div className="flex rounded-lg border border-white/10 bg-black/30 p-0.5">
+          <div className="flex rounded-[9px] border border-white/[0.08] bg-black/35 p-0.5">
             {LANGUAGE_OPTIONS.map((opt) => {
               const selected = settings.language === opt.id;
               return (
@@ -102,10 +103,10 @@ export function SystemTab({
                   key={opt.id}
                   type="button"
                   onClick={() => onUpdateSettings({ language: opt.id })}
-                  className={`whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium transition-all ${
+                  className={`whitespace-nowrap rounded-[7px] px-2.5 py-1 text-xs font-medium transition-all ${
                     selected
-                      ? "bg-sky-500/85 text-white shadow-sm"
-                      : "text-zinc-400 hover:text-zinc-200"
+                      ? "bg-white/[0.18] text-[#FAFBFF] shadow-[inset_0_0.5px_0_rgba(255,255,255,0.35),0_1px_4px_rgba(0,0,0,0.35)]"
+                      : "text-[#98989D] hover:text-[#FAFBFF]"
                   }`}
                 >
                   {opt.label}
@@ -127,7 +128,7 @@ export function SystemTab({
             />
           </SettingRow>
           {autostartMsg && (
-            <div className="mt-1 text-xs text-emerald-400">{autostartMsg}</div>
+            <div className="mt-1 text-xs text-[#30D158]">{autostartMsg}</div>
           )}
         </div>
 
@@ -146,61 +147,52 @@ export function SystemTab({
           <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 pb-0.5">
             <div className="text-xs">
               {updateError ? (
-                <span className="text-rose-400">{updateError}</span>
+                <span className="text-[#FF6961]">{updateError}</span>
               ) : updateResult?.hasUpdate ? (
-                <span className="font-medium text-sky-400">
+                <span className="font-medium text-[#78BDFF]">
                   {t.system.updateAvailable(updateResult.latestVersion)}
                 </span>
               ) : updateResult ? (
-                <span className="text-emerald-400">{t.system.upToDate}</span>
+                <span className="text-[#30D158]">{t.system.upToDate}</span>
               ) : null}
             </div>
 
             <div className="flex items-center gap-2">
               {updateResult?.hasUpdate && updateResult.downloadUrl && (
-                <LiquidGlassButton
-                  variant="pill"
-                  emphasis="primary"
-                  noDropShadow
-                  bezelWidth={10}
-                  refractScale={38}
+                <SettingsButton
+                  variant="primary"
+                  size="md"
                   disabled={updateInstalling}
                   onClick={handleDownloadAndInstall}
-                  className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium"
                 >
                   <Download className="h-3.5 w-3.5" />
                   {updateInstalling
                     ? t.system.downloadingUpdate
                     : t.system.downloadAndInstall}
-                </LiquidGlassButton>
+                </SettingsButton>
               )}
               {updateResult?.hasUpdate && (
-                <LiquidGlassButton
-                  variant="pill"
-                  noDropShadow
-                  bezelWidth={9}
-                  refractScale={36}
+                <SettingsButton
+                  variant="secondary"
+                  size="md"
                   onClick={handleOpenReleasePage}
-                  className="flex items-center gap-1 px-2.5 py-1.5 text-xs text-zinc-200"
+                  className="px-2.5"
                 >
                   <ExternalLink className="h-3 w-3" />
                   {t.system.openReleasePage}
-                </LiquidGlassButton>
+                </SettingsButton>
               )}
-              <LiquidGlassButton
-                variant="pill"
-                noDropShadow
-                bezelWidth={9}
-                refractScale={36}
+              <SettingsButton
+                variant="secondary"
+                size="md"
                 disabled={updateChecking || updateInstalling}
                 onClick={handleCheckUpdate}
-                className="flex items-center gap-1.5 px-3 py-1.5 text-xs text-zinc-200"
               >
                 <RefreshCw
                   className={`h-3 w-3 ${updateChecking ? "animate-spin" : ""}`}
                 />
                 {updateChecking ? t.system.checkingUpdate : t.system.checkUpdate}
-              </LiquidGlassButton>
+              </SettingsButton>
             </div>
           </div>
         </div>
@@ -210,72 +202,62 @@ export function SystemTab({
         <SettingsSectionHeader className="mb-3">
           {t.system.aboutSection}
         </SettingsSectionHeader>
-        <div className="divide-y divide-white/[0.06] text-xs text-zinc-300">
+        <div className="divide-y divide-white/[0.07] text-xs text-[#D6D6DE]">
           <div className="flex justify-between py-2 first:pt-0">
-            <span className="text-zinc-400">{t.system.version}</span>
-            <span className="font-mono text-zinc-100">v{appVersion}</span>
+            <span className="text-[#98989D]">{t.system.version}</span>
+            <span className="font-mono text-[#FAFBFF]">v{appVersion}</span>
           </div>
           <div className="flex justify-between py-2">
-            <span className="text-zinc-400">{t.system.audioEngine}</span>
+            <span className="text-[#98989D]">{t.system.audioEngine}</span>
             <span>Windows SMTC + WASAPI Loopback</span>
           </div>
           <div className="flex justify-between py-2 last:pb-0">
-            <span className="text-zinc-400">{t.system.framework}</span>
+            <span className="text-[#98989D]">{t.system.framework}</span>
             <span>Tauri v2 + React + TypeScript</span>
           </div>
         </div>
       </SettingsCard>
 
-      <SettingsCard className="flex items-center justify-between gap-4 border-rose-500/20">
+      <SettingsCard className="flex items-center justify-between gap-4 border-[#FF453A]/25">
         <div>
-          <div className="text-[13px] font-medium text-zinc-100">
+          <div className="text-[13px] font-medium text-[#FAFBFF]">
             {t.system.resetTitle}
           </div>
-          <div className="mt-0.5 text-[11px] text-zinc-400">
+          <div className="mt-0.5 text-[11px] text-[#98989D]">
             {t.system.resetDesc}
           </div>
         </div>
         {confirmReset ? (
           <div className="flex shrink-0 items-center gap-2">
-            <LiquidGlassButton
-              variant="pill"
-              noDropShadow
-              bezelWidth={9}
-              refractScale={36}
+            <SettingsButton
+              variant="secondary"
+              size="md"
               onClick={() => setConfirmReset(false)}
-              className="px-3 py-1.5 text-xs font-medium"
             >
               {t.common.cancel}
-            </LiquidGlassButton>
-            <LiquidGlassButton
-              variant="pill"
-              emphasis="primary"
-              noDropShadow
-              bezelWidth={10}
-              refractScale={40}
+            </SettingsButton>
+            <SettingsButton
+              variant="danger"
+              size="md"
               onClick={async () => {
                 await onResetSettings();
                 setConfirmReset(false);
               }}
-              className="px-3.5 py-1.5 text-xs font-medium"
-              style={{ background: "rgba(244, 63, 94, 0.72)" }}
+              className="!bg-[#FF453A] !border-[#FF453A]/50 !text-white hover:!bg-[#FF453A]/90 active:!bg-[#D73A31]"
             >
               {t.system.resetConfirm}
-            </LiquidGlassButton>
+            </SettingsButton>
           </div>
         ) : (
-          <LiquidGlassButton
-            variant="pill"
-            noDropShadow
-            bezelWidth={10}
-            refractScale={38}
+          <SettingsButton
+            variant="danger"
+            size="md"
             onClick={() => setConfirmReset(true)}
-            className="flex shrink-0 items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium !text-rose-300"
-            style={{ background: "rgba(244, 63, 94, 0.18)" }}
+            className="px-3.5"
           >
             <RotateCcw className="h-3.5 w-3.5" />
             {t.system.resetButton}
-          </LiquidGlassButton>
+          </SettingsButton>
         )}
       </SettingsCard>
     </>

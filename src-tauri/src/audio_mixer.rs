@@ -13,6 +13,8 @@ use tauri::{AppHandle, Emitter, Manager};
 #[cfg(target_os = "windows")]
 use std::ffi::c_void;
 #[cfg(target_os = "windows")]
+use std::sync::mpsc;
+#[cfg(target_os = "windows")]
 use windows::core::{GUID, HRESULT, Interface, PCWSTR, PWSTR};
 #[cfg(target_os = "windows")]
 use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager;
@@ -314,7 +316,7 @@ fn process_exe_stem(pid: u32) -> Option<String> {
     }
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buf = vec![0u16; 512];
+        let mut buf = [0u16; 512];
         let mut size = buf.len() as u32;
         let ok = QueryFullProcessImageNameW(
             handle,
@@ -392,15 +394,6 @@ fn resolve_session_name_cached(
             .filter(|s| !s.is_empty() && !s.starts_with('@'))
             .unwrap_or_else(|| format!("App ({pid})"))
     }
-}
-
-#[cfg(target_os = "windows")]
-fn resolve_session_name(
-    ctrl: &windows::Win32::Media::Audio::IAudioSessionControl,
-    is_system_sounds: bool,
-    pid: u32,
-) -> String {
-    resolve_session_name_cached(ctrl, is_system_sounds, pid, None)
 }
 
 #[cfg(target_os = "windows")]
@@ -595,7 +588,138 @@ where
 }
 
 #[cfg(target_os = "windows")]
+struct CachedMasterEndpoint {
+    enumerator: Option<IMMDeviceEnumerator>,
+    device_id: Option<String>,
+    endpoint: Option<IAudioEndpointVolume>,
+    last_check: Instant,
+}
+
+#[cfg(target_os = "windows")]
+impl CachedMasterEndpoint {
+    fn new() -> Self {
+        Self {
+            enumerator: None,
+            device_id: None,
+            endpoint: None,
+            last_check: Instant::now()
+                .checked_sub(Duration::from_secs(10))
+                .unwrap_or_else(Instant::now),
+        }
+    }
+
+    fn ensure(&mut self, force_refresh: bool) -> Result<&IAudioEndpointVolume, String> {
+        if self.enumerator.is_none() {
+            self.enumerator = Some(create_device_enumerator()?);
+        }
+        let need_check = force_refresh
+            || self.endpoint.is_none()
+            || self.last_check.elapsed() >= Duration::from_millis(750);
+        if need_check {
+            let dev = match get_default_render_device(self.enumerator.as_ref().unwrap()) {
+                Ok(d) => d,
+                Err(_) => {
+                    self.enumerator = Some(create_device_enumerator()?);
+                    get_default_render_device(self.enumerator.as_ref().unwrap())?
+                }
+            };
+            let dev_id = get_device_id_string(&dev).ok();
+            self.last_check = Instant::now();
+            if force_refresh || self.endpoint.is_none() || dev_id != self.device_id {
+                let ep = get_endpoint_volume(&dev)?;
+                self.device_id = dev_id;
+                self.endpoint = Some(ep);
+            }
+        }
+        self.endpoint
+            .as_ref()
+            .ok_or_else(|| "Master audio endpoint unavailable".to_string())
+    }
+
+    fn run<T, F>(&mut self, mut op: F) -> Result<T, String>
+    where
+        F: FnMut(&IAudioEndpointVolume) -> Result<T, String>,
+    {
+        match self.ensure(false).and_then(&mut op) {
+            Ok(v) => Ok(v),
+            Err(_) => {
+                self.endpoint = None;
+                self.device_id = None;
+                self.ensure(true).and_then(op)
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+enum MasterAudioCmd {
+    GetVolume(mpsc::SyncSender<Result<f32, String>>),
+    SetVolume(f32, mpsc::SyncSender<Result<(), String>>),
+    GetMute(mpsc::SyncSender<Result<bool, String>>),
+    SetMute(bool, mpsc::SyncSender<Result<(), String>>),
+}
+
+#[cfg(target_os = "windows")]
+fn master_audio_worker() -> &'static mpsc::Sender<MasterAudioCmd> {
+    static TX: OnceLock<mpsc::Sender<MasterAudioCmd>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<MasterAudioCmd>();
+        let _ = std::thread::Builder::new()
+            .name("capsule-master-audio".to_string())
+            .spawn(move || {
+                let _com = ComGuard::init();
+                let mut cached = CachedMasterEndpoint::new();
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        MasterAudioCmd::GetVolume(reply) => {
+                            let res = cached.run(|ep| unsafe {
+                                ep.GetMasterVolumeLevelScalar()
+                                    .map(|v| v.clamp(0.0, 1.0))
+                                    .map_err(|e| format!("GetMasterVolumeLevelScalar failed: {e}"))
+                            });
+                            let _ = reply.send(res);
+                        }
+                        MasterAudioCmd::SetVolume(vol, reply) => {
+                            let clamped = vol.clamp(0.0, 1.0);
+                            let res = cached.run(|ep| unsafe {
+                                ep.SetMasterVolumeLevelScalar(clamped, std::ptr::null())
+                                    .map_err(|e| format!("SetMasterVolumeLevelScalar failed: {e}"))
+                            });
+                            let _ = reply.send(res);
+                        }
+                        MasterAudioCmd::GetMute(reply) => {
+                            let res = cached.run(|ep| unsafe {
+                                ep.GetMute()
+                                    .map(|b| b.as_bool())
+                                    .map_err(|e| format!("GetMute failed: {e}"))
+                            });
+                            let _ = reply.send(res);
+                        }
+                        MasterAudioCmd::SetMute(muted, reply) => {
+                            let res = cached.run(|ep| unsafe {
+                                ep.SetMute(muted, std::ptr::null())
+                                    .map_err(|e| format!("SetMute failed: {e}"))
+                            });
+                            let _ = reply.send(res);
+                        }
+                    }
+                }
+            });
+        tx
+    })
+}
+
+#[cfg(target_os = "windows")]
 fn get_master_volume_sync() -> Result<f32, String> {
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    if master_audio_worker()
+        .send(MasterAudioCmd::GetVolume(reply_tx))
+        .is_ok()
+    {
+        if let Ok(res) = reply_rx.recv_timeout(Duration::from_secs(2)) {
+            return res;
+        }
+    }
     let _com = ComGuard::init()?;
     let enumerator = create_device_enumerator()?;
     let device = get_default_render_device(&enumerator)?;
@@ -615,11 +739,20 @@ fn get_master_volume_sync() -> Result<f32, String> {
 
 #[cfg(target_os = "windows")]
 fn set_master_volume_sync(volume: f32) -> Result<(), String> {
+    let clamped = volume.clamp(0.0, 1.0);
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    if master_audio_worker()
+        .send(MasterAudioCmd::SetVolume(clamped, reply_tx))
+        .is_ok()
+    {
+        if let Ok(res) = reply_rx.recv_timeout(Duration::from_secs(2)) {
+            return res;
+        }
+    }
     let _com = ComGuard::init()?;
     let enumerator = create_device_enumerator()?;
     let device = get_default_render_device(&enumerator)?;
     let ep_vol = get_endpoint_volume(&device)?;
-    let clamped = volume.clamp(0.0, 1.0);
     unsafe {
         ep_vol
             .SetMasterVolumeLevelScalar(clamped, std::ptr::null())
@@ -630,6 +763,62 @@ fn set_master_volume_sync(volume: f32) -> Result<(), String> {
 
 #[cfg(not(target_os = "windows"))]
 fn set_master_volume_sync(_volume: f32) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn get_master_mute_sync() -> Result<bool, String> {
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    if master_audio_worker()
+        .send(MasterAudioCmd::GetMute(reply_tx))
+        .is_ok()
+    {
+        if let Ok(res) = reply_rx.recv_timeout(Duration::from_secs(2)) {
+            return res;
+        }
+    }
+    let _com = ComGuard::init()?;
+    let enumerator = create_device_enumerator()?;
+    let device = get_default_render_device(&enumerator)?;
+    let ep_vol = get_endpoint_volume(&device)?;
+    unsafe {
+        let muted = ep_vol
+            .GetMute()
+            .map_err(|e| format!("GetMute failed: {e}"))?;
+        Ok(muted.as_bool())
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn get_master_mute_sync() -> Result<bool, String> {
+    Ok(false)
+}
+
+#[cfg(target_os = "windows")]
+fn set_master_mute_sync(muted: bool) -> Result<(), String> {
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    if master_audio_worker()
+        .send(MasterAudioCmd::SetMute(muted, reply_tx))
+        .is_ok()
+    {
+        if let Ok(res) = reply_rx.recv_timeout(Duration::from_secs(2)) {
+            return res;
+        }
+    }
+    let _com = ComGuard::init()?;
+    let enumerator = create_device_enumerator()?;
+    let device = get_default_render_device(&enumerator)?;
+    let ep_vol = get_endpoint_volume(&device)?;
+    unsafe {
+        ep_vol
+            .SetMute(muted, std::ptr::null())
+            .map_err(|e| format!("SetMute failed: {e}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_master_mute_sync(_muted: bool) -> Result<(), String> {
     Ok(())
 }
 
@@ -839,15 +1028,13 @@ fn emit_sessions_snapshot_debounced(app: AppHandle) {
         .is_ok()
     {
         let wait_ms = VOLUME_SNAPSHOT_DEBOUNCE_MS.saturating_sub(now.saturating_sub(last));
-        std::thread::Builder::new()
-            .name("capsule-mixer-snap".to_string())
-            .spawn(move || {
-                std::thread::sleep(Duration::from_millis(wait_ms.max(1)));
-                VOLUME_SNAPSHOT_PENDING.store(false, Ordering::Release);
-                LAST_VOLUME_SNAPSHOT_MS.store(monotonic_ms(), Ordering::Relaxed);
-                emit_sessions_snapshot(&app);
-            })
-            .ok();
+        // Reuse Tauri's managed blocking thread pool instead of spawning a fresh OS thread per drag
+        tauri::async_runtime::spawn_blocking(move || {
+            std::thread::sleep(Duration::from_millis(wait_ms.max(1)));
+            VOLUME_SNAPSHOT_PENDING.store(false, Ordering::Release);
+            LAST_VOLUME_SNAPSHOT_MS.store(monotonic_ms(), Ordering::Relaxed);
+            emit_sessions_snapshot(&app);
+        });
     }
 }
 
@@ -1021,6 +1208,12 @@ fn apply_mixer_preset_sync(preset_id: &str) -> Result<(), String> {
 
     let devices = collect_active_render_devices(&enumerator)?;
     let is_default = preset.id == "default";
+    let mut pid_cache: HashMap<u32, (String, String)> = HashMap::new();
+    let lower_targets: Vec<(String, f32)> = preset
+        .app_volumes
+        .iter()
+        .map(|(k, &v)| (k.to_ascii_lowercase(), v))
+        .collect();
 
     for (dev, is_default_dev) in devices {
         let Ok(manager) = get_session_manager(&dev) else {
@@ -1055,13 +1248,18 @@ fn apply_mixer_preset_sync(preset_id: &str) -> Result<(), String> {
                 if !is_default_dev && (is_system_sounds || pid == 0) {
                     continue;
                 }
-                let name = resolve_session_name(&ctrl, is_system_sounds, pid);
+                let name = resolve_session_name_cached(
+                    &ctrl,
+                    is_system_sounds,
+                    pid,
+                    Some(&mut pid_cache),
+                );
                 let lower_name = name.to_ascii_lowercase();
 
-                if let Some((_, &target_vol)) = preset.app_volumes.iter().find(|(k, _)| {
-                    let kl = k.to_ascii_lowercase();
-                    lower_name == kl || lower_name.contains(&kl)
-                }) {
+                if let Some((_, target_vol)) = lower_targets
+                    .iter()
+                    .find(|(kl, _)| lower_name == *kl || lower_name.contains(kl.as_str()))
+                {
                     let clamped = target_vol.clamp(0.0, 1.0);
                     let _ = simple_vol.SetMasterVolume(clamped, std::ptr::null());
                     let _ = simple_vol.SetMute(clamped <= 0.001, std::ptr::null());
@@ -1283,7 +1481,7 @@ pub fn start_call_duck_monitor(app: AppHandle) {
                     continue;
                 }
 
-                // Use 4s poll when only the compact capsule is visible and auto-duck is off;
+                // Use 8s poll when only the compact capsule is visible and auto-duck is off;
                 // keep 1.5s poll when settings is open, auto-duck is enabled, or currently ducked.
                 let poll_ms = if duck_settings_pre.auto_duck_on_call
                     || currently_ducked_pre
@@ -1291,7 +1489,7 @@ pub fn start_call_duck_monitor(app: AppHandle) {
                 {
                     1500
                 } else {
-                    4000
+                    8000
                 };
                 {
                     let (lock, cvar) = mixer_monitor_wake();
@@ -1769,6 +1967,20 @@ pub async fn get_master_volume() -> Result<f32, String> {
 #[tauri::command]
 pub async fn set_master_volume(volume: f32) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || set_master_volume_sync(volume))
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn get_master_mute() -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(get_master_mute_sync)
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn set_master_mute(muted: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || set_master_mute_sync(muted))
         .await
         .map_err(|e| format!("Task join error: {e}"))?
 }

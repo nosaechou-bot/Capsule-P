@@ -1,8 +1,10 @@
-use crate::models::BackdropRefreshRate;
+use crate::models::{BackdropRefreshRate, ThemeMode};
 #[cfg(target_os = "windows")]
 use crate::models::DockPosition;
 #[cfg(target_os = "windows")]
 use crate::settings_store;
+#[cfg(target_os = "windows")]
+use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -604,6 +606,14 @@ pub fn apply_hdr_highlight_rolloff_bgra(bgra: &mut [u8]) {
 static CAPTURE_EXCLUSION_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "windows")]
 static AFFINITY_APPLIED_HWND: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_os = "windows")]
+const AFFINITY_UNKNOWN: u8 = 0;
+#[cfg(target_os = "windows")]
+const AFFINITY_NONE: u8 = 1;
+#[cfg(target_os = "windows")]
+const AFFINITY_EXCLUDED: u8 = 2;
+#[cfg(target_os = "windows")]
+static AFFINITY_STATE: AtomicU8 = AtomicU8::new(AFFINITY_UNKNOWN);
 
 #[cfg(target_os = "windows")]
 fn ensure_capture_exclusion(hwnd: HWND) -> Result<(), String> {
@@ -611,12 +621,16 @@ fn ensure_capture_exclusion(hwnd: HWND) -> Result<(), String> {
         return Err("WDA_EXCLUDEFROMCAPTURE is unsupported on this system".to_string());
     }
     let raw = hwnd.0 as usize;
-    if raw != 0 && AFFINITY_APPLIED_HWND.load(Ordering::Acquire) == raw {
+    if raw != 0
+        && AFFINITY_STATE.load(Ordering::Acquire) == AFFINITY_EXCLUDED
+        && AFFINITY_APPLIED_HWND.load(Ordering::Acquire) == raw
+    {
         return Ok(());
     }
     match unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) } {
         Ok(()) => {
             AFFINITY_APPLIED_HWND.store(raw, Ordering::Release);
+            AFFINITY_STATE.store(AFFINITY_EXCLUDED, Ordering::Release);
             Ok(())
         }
         Err(e) => {
@@ -627,13 +641,65 @@ fn ensure_capture_exclusion(hwnd: HWND) -> Result<(), String> {
 }
 
 #[cfg(target_os = "windows")]
-pub fn init_capsule_capture_affinity(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("capsule") {
-        if let Ok(raw_hwnd) = window.hwnd() {
-            let hwnd = HWND(raw_hwnd.0);
-            let _ = ensure_capture_exclusion(hwnd);
+fn should_exclude_from_capture(app: &AppHandle) -> bool {
+    let settings = settings_store::get_backdrop_capture_settings(app);
+    !settings.allow_screen_capture && settings.theme == ThemeMode::LiquidGlass
+}
+
+#[cfg(target_os = "windows")]
+fn clear_capture_exclusion(hwnd: HWND) {
+    let raw = hwnd.0 as usize;
+    if raw != 0
+        && AFFINITY_STATE.load(Ordering::Acquire) == AFFINITY_NONE
+        && AFFINITY_APPLIED_HWND.load(Ordering::Acquire) == raw
+    {
+        return;
+    }
+    unsafe {
+        let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
+    }
+    AFFINITY_APPLIED_HWND.store(raw, Ordering::Release);
+    AFFINITY_STATE.store(AFFINITY_NONE, Ordering::Release);
+}
+
+#[cfg(target_os = "windows")]
+pub fn sync_capsule_capture_affinity(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("capsule") else {
+        return;
+    };
+    let Ok(raw_hwnd) = window.hwnd() else {
+        return;
+    };
+    let hwnd = HWND(raw_hwnd.0);
+
+    let frozen = app
+        .try_state::<BackdropCaptureState>()
+        .and_then(|s| s.0.lock().ok().map(|g| g.frozen_for_screenshot))
+        .unwrap_or(false);
+
+    if should_exclude_from_capture(app) && !frozen {
+        AFFINITY_STATE.store(AFFINITY_UNKNOWN, Ordering::Release);
+        let _ = ensure_capture_exclusion(hwnd);
+    } else {
+        AFFINITY_STATE.store(AFFINITY_UNKNOWN, Ordering::Release);
+        clear_capture_exclusion(hwnd);
+        if let Some(state) = app.try_state::<BackdropCaptureState>() {
+            if let Ok(mut cache) = state.0.lock() {
+                cache.first_visible_at = None;
+                cache.frozen_for_screenshot = false;
+                cache.invalidate();
+                cache.release_gdi();
+            }
         }
     }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn sync_capsule_capture_affinity(_app: &AppHandle) {}
+
+#[cfg(target_os = "windows")]
+pub fn init_capsule_capture_affinity(app: &AppHandle) {
+    sync_capsule_capture_affinity(app);
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -645,9 +711,11 @@ pub fn reapply_capture_affinity_if_active(app: &AppHandle, hwnd: HWND) {
         .try_state::<BackdropCaptureState>()
         .and_then(|s| s.0.lock().ok().map(|g| g.frozen_for_screenshot))
         .unwrap_or(false);
-    if !frozen {
-        AFFINITY_APPLIED_HWND.store(0, Ordering::Release);
+    if should_exclude_from_capture(app) && !frozen {
+        AFFINITY_STATE.store(AFFINITY_UNKNOWN, Ordering::Release);
         let _ = ensure_capture_exclusion(hwnd);
+    } else if !frozen {
+        clear_capture_exclusion(hwnd);
     }
 }
 
@@ -674,7 +742,18 @@ fn capture_backdrop_frame_sync(
 
     let mut cache = cache_arc.lock().map_err(|e| e.to_string())?;
 
-    if CAPTURE_EXCLUSION_UNSUPPORTED.load(Ordering::Acquire) {
+    let bc_settings = settings_store::get_backdrop_capture_settings(app);
+    if bc_settings.theme != ThemeMode::LiquidGlass {
+        cache.first_visible_at = None;
+        cache.frozen_for_screenshot = false;
+        cache.invalidate();
+        cache.release_gdi();
+        clear_capture_exclusion(hwnd);
+        return Ok(make_header(0, 0, cache.last_luma, FLAGS_HIDDEN));
+    }
+
+    let use_mag_capture = bc_settings.allow_screen_capture;
+    if !use_mag_capture && CAPTURE_EXCLUSION_UNSUPPORTED.load(Ordering::Acquire) {
         return Ok(make_header(0, 0, cache.last_luma, FLAGS_HIDDEN));
     }
 
@@ -684,14 +763,16 @@ fn capture_backdrop_frame_sync(
         cache.release_gdi();
         if cache.frozen_for_screenshot {
             cache.frozen_for_screenshot = false;
-            AFFINITY_APPLIED_HWND.store(0, Ordering::Release);
+            AFFINITY_STATE.store(AFFINITY_UNKNOWN, Ordering::Release);
             let _ = ensure_capture_exclusion(hwnd);
         }
         return Ok(make_header(0, 0, cache.last_luma, FLAGS_HIDDEN));
     }
 
-    let screenshot_mode = is_screenshot_mode_enabled();
-    if !screenshot_mode && !cache.has_valid_frame && ensure_capture_exclusion(hwnd).is_err() {
+    let screenshot_mode = !use_mag_capture && is_screenshot_mode_enabled();
+    if use_mag_capture {
+        clear_capture_exclusion(hwnd);
+    } else if !screenshot_mode && !cache.has_valid_frame && ensure_capture_exclusion(hwnd).is_err() {
         return Ok(make_header(0, 0, cache.last_luma, FLAGS_HIDDEN));
     }
     if screenshot_mode {
@@ -709,10 +790,8 @@ fn capture_backdrop_frame_sync(
             && started.elapsed() >= Duration::from_millis(SCREENSHOT_FREEZE_DELAY_MS)
         {
             cache.frozen_for_screenshot = true;
-            AFFINITY_APPLIED_HWND.store(0, Ordering::Release);
-            unsafe {
-                let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
-            }
+            AFFINITY_STATE.store(AFFINITY_UNKNOWN, Ordering::Release);
+            clear_capture_exclusion(hwnd);
             return Ok(make_header(
                 cache.last_w,
                 cache.last_h,
@@ -748,7 +827,7 @@ fn capture_backdrop_frame_sync(
     }
 
     let min_interval_ms = compute_min_capture_interval_ms(
-        settings_store::get_backdrop_refresh_rate(app),
+        bc_settings.backdrop_refresh_rate,
         get_cached_display_max_refresh_rate(false),
     );
     if !geometry_changed
@@ -767,11 +846,30 @@ fn capture_backdrop_frame_sync(
     }
 
     let pixel_byte_len = (dst_w as usize) * (dst_h as usize) * 4;
-    if cache.bgra_scratch.len() != pixel_byte_len {
-        cache.bgra_scratch.resize(pixel_byte_len, 0);
+    let total_byte_len = 16 + pixel_byte_len;
+    if cache.bgra_scratch.len() != total_byte_len {
+        cache.bgra_scratch.resize(total_byte_len, 0);
     }
 
-    {
+    if use_mag_capture {
+        cache.release_gdi();
+        if crate::mag_capture::capture_desktop_excluding_hwnd(
+            hwnd,
+            pt.x,
+            pt.y,
+            src_w,
+            src_h,
+            dst_w,
+            dst_h,
+            &mut cache.bgra_scratch[16..],
+        )
+        .is_err()
+        {
+            // Never fall back to GDI BitBlt while WDA_NONE is active (would self-capture).
+            cache.invalidate();
+            return Ok(make_header(0, 0, cache.last_luma, FLAGS_HIDDEN));
+        }
+    } else {
         let hdc_screen = unsafe { GetDC(None) };
         if hdc_screen.is_invalid() {
             return Err("GetDC(None) failed".to_string());
@@ -845,7 +943,7 @@ fn capture_backdrop_frame_sync(
                 hbmp,
                 0,
                 dst_h as u32,
-                Some(cache.bgra_scratch.as_mut_ptr() as *mut std::ffi::c_void),
+                Some(cache.bgra_scratch[16..].as_mut_ptr() as *mut std::ffi::c_void),
                 &mut bmi,
                 DIB_RGB_COLORS,
             )
@@ -856,7 +954,7 @@ fn capture_backdrop_frame_sync(
         }
     }
 
-    let hash = compute_stride_hash(&cache.bgra_scratch, pt.x, pt.y, dst_w, dst_h);
+    let hash = compute_stride_hash(&cache.bgra_scratch[16..], pt.x, pt.y, dst_w, dst_h);
     cache.last_capture_at = Some(Instant::now());
 
     if !geometry_changed
@@ -878,32 +976,28 @@ fn capture_backdrop_frame_sync(
     }
 
     let is_bottom_dock = matches!(
-        settings_store::get_dock_position(app),
+        bc_settings.dock_position,
         DockPosition::BottomLeft | DockPosition::BottomRight
     );
     let (raw_luma, _clip_ratio) = compute_anchored_luma_and_clip_bgra(
-        &cache.bgra_scratch,
+        &cache.bgra_scratch[16..],
         dst_w as usize,
         dst_h as usize,
         is_bottom_dock,
     );
-    // Always apply the continuous Reinhard highlight roll-off LUT (identity for 0..=205,
-    // soft shoulder for 206..=255) so switching tabs or opening popovers never crosses a
-    // binary highlight-compression cliff.
-    apply_hdr_highlight_rolloff_bgra(&mut cache.bgra_scratch);
+    // HDR Reinhard highlight roll-off (knee = 205/255) is performed directly on the GPU
+    // inside `LiquidGlassWebGL.tsx`'s fragment shader (`sampleBackdrop`), saving a full
+    // CPU pass over 600KB+ pixel buffers every frame.
     let avg_luma = soft_reinhard_luma(raw_luma);
-    // Avoid zero-initializing 600KB+ before overwriting: allocate capacity and append header + pixels.
-    let mut out = Vec::with_capacity(16 + pixel_byte_len);
-    let mut header = [0u8; 16];
     write_header(
-        &mut header,
+        &mut cache.bgra_scratch[..16],
         dst_w as u32,
         dst_h as u32,
         avg_luma,
         FLAGS_FULL_FRAME | FLAGS_PIXEL_BGRA,
     );
-    out.extend_from_slice(&header);
-    out.extend_from_slice(&cache.bgra_scratch);
+    // Hand ownership directly to IPC response instead of cloning ~140KB per changed frame
+    let out = std::mem::take(&mut cache.bgra_scratch);
 
     cache.last_hash = hash;
     cache.has_valid_frame = true;

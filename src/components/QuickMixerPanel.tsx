@@ -1,9 +1,10 @@
-import React, { useEffect, useId, useRef, useState } from "react";
-import { AnimatePresence, LayoutGroup, motion } from "framer-motion";
+import React, { useCallback, useEffect, useId, useRef, useState } from "react";
+import { AnimatePresence, LayoutGroup, motion, useReducedMotion } from "framer-motion";
 import {
   Check,
   ChevronDown,
   Headphones,
+  Layers,
   Moon,
   SlidersHorizontal,
   Sparkles,
@@ -30,7 +31,6 @@ import {
 import {
   GlassBeadSlider,
   LIQUID_PILL_SPRING,
-  LIQUID_POPOVER_SPRING,
   LiquidGlassButton,
   LiquidGlassSurface,
 } from "./LiquidGlassSurface";
@@ -95,16 +95,93 @@ export const QuickMixerPanel: React.FC<QuickMixerPanelProps> = React.memo(({
 }) => {
   const t = useI18n(language);
   const layoutScopeId = useId();
+  const reducedMotion = Boolean(useReducedMotion());
   // Defer shared-layout pill animation until after capsule unfold settles so pills
   // never fly in vertically from a stale or pre-expand Y coordinate when opening the tab.
   const [pillsReady, setPillsReady] = useState(false);
+  const [presetMenuOpen, setPresetMenuOpen] = useState(false);
   const [deviceMenuOpen, setDeviceMenuOpen] = useState(false);
+  const presetMenuRef = useRef<HTMLDivElement | null>(null);
   const deviceMenuRef = useRef<HTMLDivElement | null>(null);
+  const sessionsScrollRef = useRef<HTMLDivElement | null>(null);
+  const presetScrollRef = useRef<HTMLDivElement | null>(null);
+  const deviceScrollRef = useRef<HTMLDivElement | null>(null);
+  const [sessionsDissolve, setSessionsDissolve] = useState("");
+  const [presetDissolve, setPresetDissolve] = useState("");
+  const [deviceDissolve, setDeviceDissolve] = useState("");
+  const isLiquidGlass = theme === "liquid-glass";
+
+  const computeScrollDissolve = useCallback((el: HTMLDivElement | null): string => {
+    if (!el) return "";
+    const maxScroll = el.scrollHeight - el.clientHeight;
+    if (maxScroll <= 2) return "";
+    const canTop = el.scrollTop > 2;
+    const canBottom = el.scrollTop < maxScroll - 2;
+    if (canTop && canBottom) return "lg-scroll-dissolve-both";
+    if (canTop) return "lg-scroll-dissolve-top";
+    if (canBottom) return "lg-scroll-dissolve-bottom";
+    return "";
+  }, []);
+
+  const syncSessionsDissolve = useCallback(() => {
+    const next = computeScrollDissolve(sessionsScrollRef.current);
+    setSessionsDissolve((prev) => (prev === next ? prev : next));
+  }, [computeScrollDissolve]);
+
+  const syncPresetDissolve = useCallback(() => {
+    const next = computeScrollDissolve(presetScrollRef.current);
+    setPresetDissolve((prev) => (prev === next ? prev : next));
+  }, [computeScrollDissolve]);
+
+  const syncDeviceDissolve = useCallback(() => {
+    const next = computeScrollDissolve(deviceScrollRef.current);
+    setDeviceDissolve((prev) => (prev === next ? prev : next));
+  }, [computeScrollDissolve]);
+
+  useEffect(() => {
+    syncSessionsDissolve();
+  }, [sessions.length, syncSessionsDissolve]);
+
+  useEffect(() => {
+    if (!presetMenuOpen) {
+      setPresetDissolve("");
+      return;
+    }
+    const raf = window.requestAnimationFrame(syncPresetDissolve);
+    return () => window.cancelAnimationFrame(raf);
+  }, [presetMenuOpen, mixerPresets.length, syncPresetDissolve]);
+
+  useEffect(() => {
+    if (!deviceMenuOpen) {
+      setDeviceDissolve("");
+      return;
+    }
+    const raf = window.requestAnimationFrame(syncDeviceDissolve);
+    return () => window.cancelAnimationFrame(raf);
+  }, [deviceMenuOpen, devices.length, syncDeviceDissolve]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setPillsReady(true), 340);
     return () => window.clearTimeout(timer);
   }, []);
+
+  useEffect(() => {
+    if (!presetMenuOpen) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (presetMenuRef.current && !presetMenuRef.current.contains(e.target as Node)) {
+        setPresetMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setPresetMenuOpen(false);
+    };
+    window.addEventListener("mousedown", onDocDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onDocDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [presetMenuOpen]);
 
   useEffect(() => {
     if (!deviceMenuOpen) return;
@@ -150,8 +227,14 @@ export const QuickMixerPanel: React.FC<QuickMixerPanelProps> = React.memo(({
 
   const presetPills =
     mixerPresets.length > 0
-      ? mixerPresets.slice(0, 4).map((p) => ({ id: p.id, label: presetLabelById[p.id] ?? p.name }))
+      ? mixerPresets.map((p) => ({
+          id: p.id,
+          label: presetLabelById[p.id] ?? p.name,
+        }))
       : builtinMixerPills;
+  const activePreset = presetPills.find((p) => p.id === activeMixerPresetId) ?? null;
+  const activePresetLabel =
+    activePreset?.label ?? presetPills[0]?.label ?? t.capsule.quickMixer.presets.default;
 
   const activeDevice = devices.find((d) => d.isDefault) ?? devices[0] ?? null;
   const activeDeviceLabel = activeDevice?.name || t.capsule.quickMixer.systemDefaultOutput;
@@ -176,16 +259,25 @@ export const QuickMixerPanel: React.FC<QuickMixerPanelProps> = React.memo(({
             bezelWidth={9}
             refractScale={36}
             onClick={onToggleMasterMute}
+            aria-pressed={masterMuted}
+            aria-label={t.capsule.masterMuteTitle}
             className="flex h-6 w-6 items-center justify-center justify-self-center rounded-full"
             title={t.capsule.masterMuteTitle}
           >
             {masterMuted ? (
-              <VolumeX className="h-3.5 w-3.5 text-rose-500" />
+              <VolumeX
+                className={isLiquidGlass ? "h-3.5 w-3.5" : "h-3.5 w-3.5 text-rose-500"}
+                style={isLiquidGlass ? { color: "var(--lg-destructive)" } : undefined}
+              />
             ) : (
               <Volume2 className="h-3.5 w-3.5" style={{ color: accentColor }} />
             )}
           </LiquidGlassButton>
-          <span className="truncate whitespace-nowrap text-left text-[11px] font-semibold leading-none tracking-[-0.01em] lg-text-primary">
+          <span
+            className={`truncate whitespace-nowrap text-left text-[11px] font-semibold leading-none lg-text-primary ${
+              isLiquidGlass ? "lg-track-11" : "tracking-[-0.01em]"
+            }`}
+          >
             {t.capsule.quickMixer.masterVolume}
           </span>
           <GlassBeadSlider
@@ -208,8 +300,10 @@ export const QuickMixerPanel: React.FC<QuickMixerPanelProps> = React.memo(({
         {/* Scrollable Per-App Volume Sliders (up to 5 visible without scrolling, zero native scrollbars) */}
         {sessions.length > 0 && (
           <div
+            ref={sessionsScrollRef}
+            onScroll={syncSessionsDissolve}
             className={`capsule-no-scrollbar flex max-h-[144px] flex-col gap-1 overflow-x-hidden overflow-y-auto ${
-              sessions.length > 5 ? "lg-scroll-edge-mask py-1.5" : "py-0.5"
+              sessions.length > 5 ? `${sessionsDissolve} py-1.5` : "py-0.5"
             }`}
           >
             {sessions.map((session) => (
@@ -222,17 +316,24 @@ export const QuickMixerPanel: React.FC<QuickMixerPanelProps> = React.memo(({
                   bezelWidth={9}
                   refractScale={36}
                   onClick={() => onSessionMute(session.id, !session.muted)}
+                  aria-pressed={session.muted}
+                  aria-label={`${session.name} ${session.muted ? t.capsule.quickMixer.unmute : t.capsule.quickMixer.mute}`}
                   className="flex h-6 w-6 items-center justify-center justify-self-center rounded-full"
                   title={session.muted ? t.capsule.quickMixer.unmute : t.capsule.quickMixer.mute}
                 >
                   {session.muted ? (
-                    <VolumeX className="h-3 w-3 text-rose-500" />
+                    <VolumeX
+                      className={isLiquidGlass ? "h-3 w-3" : "h-3 w-3 text-rose-500"}
+                      style={isLiquidGlass ? { color: "var(--lg-destructive)" } : undefined}
+                    />
                   ) : (
                     <Volume2 className="h-3 w-3" />
                   )}
                 </LiquidGlassButton>
                 <span
-                  className="truncate text-left text-[10.5px] font-medium leading-none lg-text-secondary"
+                  className={`truncate text-left text-[10.5px] font-medium leading-none lg-text-secondary ${
+                    isLiquidGlass ? "lg-track-11" : ""
+                  }`}
                   title={session.name}
                 >
                   {session.name}
@@ -257,64 +358,195 @@ export const QuickMixerPanel: React.FC<QuickMixerPanelProps> = React.memo(({
           </div>
         )}
 
-        {/* Scene Presets Segmented Groove + EQ Cycle Pill */}
-        <div className="lg-divider flex min-w-0 items-center justify-between gap-1 border-t pt-1.5">
-          <div className="lg-groove flex min-w-0 shrink items-center gap-0.5 rounded-full p-[2.5px]">
-            {presetPills.map((pill) => {
-              const active = activeMixerPresetId === pill.id;
-              return (
-                <button
-                  key={pill.id}
-                  type="button"
-                  onClick={() => onApplyMixerPreset(pill.id)}
-                  className={`relative z-10 shrink-0 whitespace-nowrap rounded-full px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
-                    active ? "lg-text-primary" : "lg-text-secondary hover:opacity-100"
+        {/* Option 1: Apple Control Center Symmetric 2-Line Micro Tiles (Mixer Preset & EQ) */}
+        <div
+          className={`grid min-w-0 grid-cols-2 items-center gap-2 border-t pt-1.5 ${
+            isLiquidGlass ? "lg-divider" : "border-white/[0.08]"
+          }`}
+        >
+          <div ref={presetMenuRef} className="relative min-w-0">
+            <LiquidGlassButton
+              variant="pill"
+              theme={theme}
+              inkMode={inkMode}
+              active={presetMenuOpen}
+              noDropShadow
+              refractEnabled={isLiquidGlass && refractEnabled}
+              bezelWidth={9}
+              refractScale={38}
+              style={{ borderRadius: 12 }}
+              onClick={() => {
+                setDeviceMenuOpen(false);
+                setPresetMenuOpen((open) => !open);
+              }}
+              aria-label={`${t.capsule.tabs.mixer}: ${activePresetLabel}`}
+              aria-haspopup="listbox"
+              aria-expanded={presetMenuOpen}
+              className="flex h-[38px] w-full min-w-0 items-center gap-2 px-2 text-left"
+              title={`${t.mixer.presetsSection}: ${activePresetLabel}`}
+            >
+              <span
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full"
+                style={{
+                  backgroundColor: isLiquidGlass
+                    ? "rgba(10, 132, 255, 0.15)"
+                    : "rgba(255, 255, 255, 0.12)",
+                  color: isLiquidGlass ? "#0A84FF" : accentColor,
+                }}
+              >
+                <Layers className="h-3.5 w-3.5" />
+              </span>
+              <span className="min-w-0 flex-1 leading-tight">
+                <span
+                  className={`block truncate text-[10px] font-medium lg-text-muted ${
+                    isLiquidGlass ? "lg-track-11" : ""
                   }`}
                 >
-                  {active &&
-                    (pillsReady ? (
-                      <motion.span
-                        initial={false}
-                        layout="position"
-                        layoutId={`lg-mixer-preset-pill-${layoutScopeId}`}
-                        transition={LIQUID_PILL_SPRING}
-                        className="lg-sliding-pill absolute inset-0 -z-10 rounded-full"
-                      />
-                    ) : (
-                      <span className="lg-sliding-pill absolute inset-0 -z-10 rounded-full" />
-                    ))}
-                  <span>{pill.label}</span>
-                </button>
-              );
-            })}
+                  {t.capsule.tabs.mixer}
+                </span>
+                <span className="block truncate text-[11.5px] font-semibold lg-text-primary">
+                  {activePresetLabel}
+                </span>
+              </span>
+            </LiquidGlassButton>
+
+            <AnimatePresence>
+              {presetMenuOpen && (
+                <motion.div
+                  data-capsule-hit-region="true"
+                  data-capsule-hit-kind="preset-menu"
+                  role="listbox"
+                  aria-label={t.mixer.presetsSection}
+                  initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 4 }}
+                  transition={
+                    reducedMotion
+                      ? { duration: 0.08 }
+                      : {
+                          opacity: { duration: 0.14, ease: [0.22, 1, 0.36, 1] },
+                          y: { duration: 0.18, ease: [0.22, 1, 0.36, 1] },
+                        }
+                  }
+                  className="absolute bottom-full left-0 z-50 mb-1.5 w-full min-w-[168px]"
+                >
+                  <LiquidGlassSurface
+                    theme={theme}
+                    materialTier="panel"
+                    inkModeOverride={inkMode}
+                    surfaceVariant="embedded-popover"
+                    dynamicPalette={palette}
+                    borderRadius={16}
+                    disableRefraction
+                    className="w-full p-1.5"
+                  >
+                    <div className="mb-1 flex items-center justify-between px-2 pt-0.5">
+                      <span className="text-[9.5px] font-semibold uppercase tracking-[0.06em] lg-text-muted">
+                        {t.mixer.presetsSection}
+                      </span>
+                      {presetPills.length > 0 && (
+                        <span className="text-[9.5px] tabular-nums lg-text-muted">
+                          {presetPills.length}
+                        </span>
+                      )}
+                    </div>
+                    <div
+                      ref={presetScrollRef}
+                      onScroll={syncPresetDissolve}
+                      className={`capsule-no-scrollbar flex max-h-40 flex-col gap-0.5 overflow-y-auto overflow-x-hidden ${presetDissolve}`}
+                    >
+                      {presetPills.map((preset) => {
+                        const selected = preset.id === activeMixerPresetId;
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            role="option"
+                            aria-selected={selected}
+                            onClick={() => {
+                              onApplyMixerPreset(preset.id);
+                              setPresetMenuOpen(false);
+                            }}
+                            className={`flex w-full items-center gap-1.5 rounded-xl px-2 py-1.5 text-left text-[10.5px] transition-colors ${
+                              selected
+                                ? "lg-chip-active font-semibold lg-text-primary"
+                                : "lg-hover-surface lg-text-secondary"
+                            }`}
+                          >
+                            <Layers
+                              className="h-3 w-3 shrink-0"
+                              style={{ color: selected ? accentColor : undefined }}
+                            />
+                            <span className="min-w-0 flex-1 truncate">{preset.label}</span>
+                            {selected && (
+                              <Check
+                                className="h-3 w-3 shrink-0"
+                                style={{ color: accentColor }}
+                              />
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </LiquidGlassSurface>
+                </motion.div>
+              )}
+            </AnimatePresence>
           </div>
 
           <LiquidGlassButton
             variant="pill"
+            theme={theme}
             inkMode={inkMode}
             noDropShadow
-            refractEnabled={refractEnabled}
+            refractEnabled={isLiquidGlass && refractEnabled}
             bezelWidth={9}
             refractScale={38}
+            style={{ borderRadius: 12 }}
             onClick={onCycleEqPreset}
-            className="flex h-[22px] shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2 text-[10px] font-medium"
+            aria-label={`${t.settingsShell.nav.eq}: ${activeEqLabel}`}
+            className="flex h-[38px] w-full min-w-0 items-center gap-2 px-2 text-left"
             title={t.capsule.quickMixer.cycleEqTitle}
           >
-            <SlidersHorizontal className="h-2.5 w-2.5 shrink-0" style={{ color: accentColor }} />
-            <span>{activeEqLabel}</span>
+            <span
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full"
+              style={{
+                backgroundColor: isLiquidGlass
+                  ? "rgba(94, 92, 230, 0.15)"
+                  : "rgba(255, 255, 255, 0.12)",
+                color: isLiquidGlass ? "#5E5CE6" : accentColor,
+              }}
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+            </span>
+            <span className="min-w-0 flex-1 leading-tight">
+              <span
+                className={`block truncate text-[10px] font-medium lg-text-muted ${
+                  isLiquidGlass ? "lg-track-11" : ""
+                }`}
+              >
+                {t.settingsShell.nav.eq}
+              </span>
+              <span className="block truncate text-[11.5px] font-semibold lg-text-primary">
+                {activeEqLabel}
+              </span>
+            </span>
           </LiquidGlassButton>
         </div>
 
-        {/* Custom Liquid Glass Output Device Selector & Backend-Synced Sleep Timer */}
-        <div className="flex min-w-0 items-center justify-between gap-1.5">
-          <div ref={deviceMenuRef} className="relative min-w-0 flex-1">
+        {/* Custom Liquid Glass Output Device Selector & Backend-Synced Sleep Timer (2-col grid aligned with top tiles) */}
+        <div className="grid min-w-0 grid-cols-2 items-center gap-2">
+          <div ref={deviceMenuRef} className="relative min-w-0">
             <button
               type="button"
-              onClick={() => setDeviceMenuOpen((open) => !open)}
+              onClick={() => {
+                setPresetMenuOpen(false);
+                setDeviceMenuOpen((open) => !open);
+              }}
               aria-label={t.capsule.quickMixer.outputDevice}
               aria-haspopup="listbox"
               aria-expanded={deviceMenuOpen}
-              className="lg-groove flex h-[24px] w-full min-w-0 items-center gap-1.5 rounded-full px-2 text-left transition-opacity hover:opacity-95"
+              className="lg-groove flex h-[26px] w-full min-w-0 items-center gap-1.5 rounded-[10px] px-2 text-left transition-opacity hover:opacity-95"
               title={activeDeviceLabel}
             >
               <Headphones className="h-3 w-3 shrink-0 lg-text-secondary" />
@@ -322,9 +554,9 @@ export const QuickMixerPanel: React.FC<QuickMixerPanelProps> = React.memo(({
                 {activeDeviceLabel}
               </span>
               <ChevronDown
-                className={`h-2.5 w-2.5 shrink-0 lg-text-muted transition-transform duration-200 ${
-                  deviceMenuOpen ? "rotate-180" : ""
-                }`}
+                className={`h-2.5 w-2.5 shrink-0 will-change-transform lg-text-muted ${
+                  reducedMotion ? "" : "transition-transform duration-200"
+                } ${deviceMenuOpen ? "rotate-180" : ""}`}
               />
             </button>
 
@@ -335,20 +567,27 @@ export const QuickMixerPanel: React.FC<QuickMixerPanelProps> = React.memo(({
                   data-capsule-hit-kind="device-menu"
                   role="listbox"
                   aria-label={t.capsule.quickMixer.outputDeviceListAria}
-                  initial={{ opacity: 0, scale: 0.9, y: 4 }}
-                  animate={{ opacity: 1, scale: 1, y: 0 }}
-                  exit={{ opacity: 0, scale: 0.9, y: 4 }}
-                  transition={LIQUID_POPOVER_SPRING}
+                  initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 4 }}
+                  transition={
+                    reducedMotion
+                      ? { duration: 0.08 }
+                      : {
+                          opacity: { duration: 0.14, ease: [0.22, 1, 0.36, 1] },
+                          y: { duration: 0.18, ease: [0.22, 1, 0.36, 1] },
+                        }
+                  }
                   style={{
-                    transformOrigin: "bottom left",
                     bottom: "calc(100% + 6px)",
                   }}
                   className="absolute left-0 z-50 w-[216px]"
                 >
                   <LiquidGlassSurface
                     theme={theme}
+                    materialTier="panel"
                     inkModeOverride={inkMode}
-                    surfaceVariant="popover"
+                    surfaceVariant="embedded-popover"
                     dynamicPalette={palette}
                     borderRadius={16}
                     disableRefraction
@@ -364,7 +603,11 @@ export const QuickMixerPanel: React.FC<QuickMixerPanelProps> = React.memo(({
                         </span>
                       )}
                     </div>
-                    <div className="capsule-no-scrollbar flex max-h-[116px] flex-col gap-0.5 overflow-y-auto overflow-x-hidden">
+                    <div
+                      ref={deviceScrollRef}
+                      onScroll={syncDeviceDissolve}
+                      className={`capsule-no-scrollbar flex max-h-[116px] flex-col gap-0.5 overflow-y-auto overflow-x-hidden ${deviceDissolve}`}
+                    >
                       {devices.length === 0 ? (
                         <div className="flex items-center gap-1.5 rounded-xl px-2 py-1.5 text-[10.5px] lg-text-muted">
                           <Headphones className="h-3 w-3 shrink-0" />
@@ -411,7 +654,7 @@ export const QuickMixerPanel: React.FC<QuickMixerPanelProps> = React.memo(({
             </AnimatePresence>
           </div>
 
-          <div className="lg-groove flex h-[24px] shrink-0 items-center gap-0.5 rounded-full p-[2.5px] pl-1.5">
+          <div className="lg-groove flex h-[26px] w-full min-w-0 items-center gap-0.5 rounded-[10px] p-[2.5px] pl-1.5">
             <Moon className="mr-0.5 h-2.5 w-2.5 shrink-0 lg-text-muted" />
             {sleepPresetItems.map((item) => {
               const active = sleepTimer.presetKey === item.key;
@@ -419,24 +662,26 @@ export const QuickMixerPanel: React.FC<QuickMixerPanelProps> = React.memo(({
                 <button
                   key={item.key}
                   type="button"
+                  aria-pressed={active}
                   onClick={() => onSetSleepTimer(item.key)}
-                  className={`relative z-10 shrink-0 whitespace-nowrap rounded-full px-1.5 py-0.5 text-[9.5px] font-medium transition-colors ${
+                  className={`relative z-10 flex h-full min-w-0 flex-1 items-center justify-center whitespace-nowrap rounded-[7.5px] px-1 text-[9.5px] font-medium transition-colors ${
                     active ? "lg-text-primary" : "lg-text-muted hover:opacity-100"
                   }`}
                 >
-                  {active &&
-                    (pillsReady ? (
-                      <motion.span
-                        initial={false}
-                        layout="position"
-                        layoutId={`lg-mixer-sleep-pill-${layoutScopeId}`}
-                        transition={LIQUID_PILL_SPRING}
-                        className="lg-sliding-pill absolute inset-0 -z-10 rounded-full"
-                      />
-                    ) : (
-                      <span className="lg-sliding-pill absolute inset-0 -z-10 rounded-full" />
-                    ))}
-                  <span>{item.label}</span>
+                  {active && (
+                    <motion.span
+                      initial={false}
+                      layout="position"
+                      layoutId={`lg-mixer-sleep-pill-${layoutScopeId}`}
+                      transition={
+                        reducedMotion || !pillsReady
+                          ? { duration: 0 }
+                          : LIQUID_PILL_SPRING
+                      }
+                      className="lg-sliding-pill absolute inset-0 -z-10 rounded-[7.5px]"
+                    />
+                  )}
+                  <span className="truncate">{item.label}</span>
                 </button>
               );
             })}

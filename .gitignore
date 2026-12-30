@@ -4,6 +4,9 @@ node_modules/
 # Frontend build output
 dist/
 
+# Local AI Studio reference scratch assets (never bundle into binary)
+public/assets/aistudio/
+
 # Tauri / Rust build artifacts
 src-tauri/target/
 src-tauri/gen/schemas/

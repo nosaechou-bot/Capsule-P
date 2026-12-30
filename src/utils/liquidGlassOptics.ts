@@ -200,11 +200,12 @@ export function evaluateViscousTimeline(
   }
 
   const u = t / VISCOUS_RETRACT_DURATION_MS;
-  // Approach edge gently first (0..0.35), then accelerate suction into bezel once meniscus fuses (0.35..1.0)
+  // Approach edge gently first (0..0.36), then accelerate suction into bezel once meniscus fuses (0.36..1.0).
+  // C1 velocity continuity at u = 0.36: v1_left / 0.36 = -28 / 0.36 = -77.7778 = v0_right / 0.64 => v0_right = -49.7778
   const axialY =
     u < 0.36
-      ? cubicHermite(u / 0.36, 0, -14, -9.5, -36)
-      : cubicHermite((u - 0.36) / 0.64, -9.5, -48, -58, -88);
+      ? cubicHermite(u / 0.36, 0, -14, -9.5, -28)
+      : cubicHermite((u - 0.36) / 0.64, -9.5, -49.7778, -58, -82);
 
   // Reach/elongate toward edge before contact, then flatten horizontally into bezel puddle
   const reach = Math.sin(clamp(u / 0.52, 0, 1) * Math.PI) * 0.085;

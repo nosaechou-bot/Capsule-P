@@ -1,55 +1,48 @@
-import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { motion, type MotionStyle } from "framer-motion";
+import React, {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import type { InkMode, ThemeMode } from "../types/ipc";
 import type { SpectrumStore } from "../hooks/useCapsuleBackend";
 import type { DynamicPalette } from "../utils/colorExtract";
 import { resolvePopoverGlassVisuals } from "../utils/capsuleLogic";
 import { computeCapillaryWaistHalfWidth } from "../utils/liquidGlassOptics";
+import {
+  FIRST_FRAME_PRE_STEP_SEC,
+  resolveMaterialTierSpec,
+  stepAnalyticalSpring,
+  type LiquidGlassMaterialTier,
+  type SpringState,
+} from "../utils/appleSpring";
+import { prefersReducedMotionNow, useA11yMediaPrefs } from "../utils/runtimeEnv";
 import { LiquidGlass } from "./LiquidGlass";
 import {
+  getBackdropOpticalSnapshot,
   LiquidGlassWebGL,
+  type ContactLightHandle,
   type OpticalBackdropState,
   type ViscousShaderParams,
 } from "./LiquidGlassWebGL";
 
-// Physically grounded Apple WWDC25 Liquid Glass spring dynamics (SKILL.md §2 & §5)
-export const LIQUID_EMERGE_SPRING = {
-  type: "spring" as const,
-  stiffness: 380,
-  damping: 30,
-  mass: 0.82,
-};
+import {
+  LiquidGlassContactContext,
+  type LiquidGlassContactContextValue,
+} from "./liquid-glass/liquidGlassContext";
 
-export const LIQUID_MORPH_SPRING = {
-  type: "spring" as const,
-  stiffness: 400,
-  damping: 31,
-  mass: 0.80,
-};
-
-/** SKILL.md §5.1: Popover / Menu Origin Liquid Emergence exact spring */
-export const LIQUID_POPOVER_SPRING = {
-  type: "spring" as const,
-  stiffness: 420,
-  damping: 28,
-  mass: 0.8,
-};
-
-/** SKILL.md §5.2: Sliding Glass Pill / Tab Indicator spring */
-export const LIQUID_PILL_SPRING = {
-  type: "spring" as const,
-  stiffness: 440,
-  damping: 28,
-  mass: 0.78,
-};
-
-export const LIQUID_SNAPPY_SPRING = LIQUID_POPOVER_SPRING;
-export const LIQUID_SPRING = LIQUID_MORPH_SPRING;
-
-export const LIQUID_UNFOLD_TRANSITION = {
-  height: LIQUID_MORPH_SPRING,
-  opacity: { duration: 0.18, ease: [0.22, 1, 0.36, 1] as const },
-};
+export {
+  LIQUID_MORPH_SPRING,
+  LIQUID_PILL_SPRING,
+  LIQUID_POPOVER_SPRING,
+  LiquidGlassContactContext,
+  useLiquidGlassContact,
+  useLiquidGlassTheme,
+  type LiquidGlassContactContextValue,
+} from "./liquid-glass/liquidGlassContext";
 
 export interface ViscousFallbackPreview {
   edgeSide: -1 | 0 | 1;
@@ -83,8 +76,10 @@ interface LiquidGlassSurfaceProps {
   disableRefraction?: boolean;
   /** Optional ink mode override for non-WebGL surfaces (popovers/toasts) to inherit parent capsule contrast */
   inkModeOverride?: InkMode;
-  /** Optical surface role: `"popover"` uses glare-free frosted fill that resists bright backdrop washout */
-  surfaceVariant?: "capsule" | "popover";
+  /** Optical surface role: `"popover"` uses glare-free frosted fill; `"embedded-popover"` fits inside an `overflow-hidden` capsule shell; `"chip"` uses tucked low-profile droplet elevation */
+  surfaceVariant?: "capsule" | "popover" | "embedded-popover" | "chip";
+  /** SKILL.md §2 Material Tier (defaults from surfaceVariant; explicit bezelWidth/frostRadius override tier defaults) */
+  materialTier?: LiquidGlassMaterialTier;
   onInkModeChange?: (ink: InkMode) => void;
   onLiveWebGLChange?: (live: boolean) => void;
   onMouseEnter?: React.MouseEventHandler<HTMLDivElement>;
@@ -98,37 +93,7 @@ interface LiquidGlassSurfaceProps {
   onDragStart?: React.DragEventHandler<HTMLDivElement>;
 }
 
-function useA11yMediaPrefs() {
-  const [prefs, setPrefs] = useState(() => {
-    if (typeof window === "undefined" || !window.matchMedia) {
-      return { reducedTransparency: false, highContrast: false };
-    }
-    return {
-      reducedTransparency: window.matchMedia("(prefers-reduced-transparency: reduce)").matches,
-      highContrast: window.matchMedia("(prefers-contrast: more)").matches,
-    };
-  });
 
-  useEffect(() => {
-    if (typeof window === "undefined" || !window.matchMedia) return;
-    const mTrans = window.matchMedia("(prefers-reduced-transparency: reduce)");
-    const mContrast = window.matchMedia("(prefers-contrast: more)");
-    const update = () => {
-      setPrefs({
-        reducedTransparency: mTrans.matches,
-        highContrast: mContrast.matches,
-      });
-    };
-    mTrans.addEventListener("change", update);
-    mContrast.addEventListener("change", update);
-    return () => {
-      mTrans.removeEventListener("change", update);
-      mContrast.removeEventListener("change", update);
-    };
-  }, []);
-
-  return prefs;
-}
 
 /**
  * Analytical Catenoid Meniscus SVG fallback rendered ONLY when live Win32 WebGL backdrop
@@ -214,9 +179,9 @@ export const LiquidGlassSurface: React.FC<LiquidGlassSurfaceProps> = React.memo(
   wrapperClassName = "",
   style,
   borderRadius = 24,
-  bezelWidth = 20,
+  bezelWidth,
   refractionScale = 34,
-  frostRadius = 4.2,
+  frostRadius,
   theme = "liquid-glass",
   dynamicPalette,
   albumArtUrl = null,
@@ -231,6 +196,7 @@ export const LiquidGlassSurface: React.FC<LiquidGlassSurfaceProps> = React.memo(
   disableRefraction = false,
   inkModeOverride,
   surfaceVariant = "capsule",
+  materialTier,
   onInkModeChange,
   onLiveWebGLChange,
   onMouseEnter,
@@ -244,18 +210,132 @@ export const LiquidGlassSurface: React.FC<LiquidGlassSurfaceProps> = React.memo(
   onDragStart,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const outerShadowRef = useRef<HTMLDivElement | null>(null);
   const spotlightRef = useRef<HTMLDivElement | null>(null);
   const wakeWebGLDrawRef = useRef<((extendMotionMs?: number) => void) | null>(null);
+  const contactHandleRef = useRef<ContactLightHandle | null>(null);
   const { reducedTransparency, highContrast } = useA11yMediaPrefs();
+
+  // Single-source analytical spring for borderRadius (DOM clip + outer shadow + WebGL u_radius, 0.00px desync)
+  const initialRadius = Number.isFinite(borderRadius) ? Math.max(0, borderRadius) : 24;
+  const liveRadiusRef = useRef<number>(initialRadius);
+  const stepLiveRadiusRef = useRef<((nowMs: number) => boolean) | null>(null);
+  const radiusSpringRef = useRef<SpringState>({ x: initialRadius, v: 0 });
+  const radiusTargetRef = useRef<number>(initialRadius);
+  const radiusRafRef = useRef<number | null>(null);
+  const radiusLastTsRef = useRef<number>(0);
+
+  const applyLiveBorderRadius = useCallback((r: number, wakeWebGL = true) => {
+    const safeR = Number.isFinite(r) ? Math.max(0, r) : 0;
+    liveRadiusRef.current = safeR;
+    const cssR = `${safeR.toFixed(2)}px`;
+    if (containerRef.current) {
+      containerRef.current.style.borderRadius = cssR;
+    }
+    if (outerShadowRef.current) {
+      outerShadowRef.current.style.borderRadius = cssR;
+    }
+    if (wakeWebGL) {
+      wakeWebGLDrawRef.current?.(0);
+    }
+  }, []);
+
+  const stepRadiusAt = useCallback(
+    (now: number, wakeWebGL: boolean): boolean => {
+      if (radiusRafRef.current === null) return true;
+      if (now <= radiusLastTsRef.current) return false;
+      const dt = Math.min(0.05, Math.max(0.001, (now - radiusLastTsRef.current) / 1000));
+      radiusLastTsRef.current = now;
+      const res = stepAnalyticalSpring(radiusSpringRef.current, radiusTargetRef.current, dt, {
+        response: 0.28,
+        damping: 1.0,
+        tol: 0.02,
+      });
+      radiusSpringRef.current = { x: res.x, v: res.v };
+      applyLiveBorderRadius(res.x, wakeWebGL);
+      if (res.settled) {
+        window.cancelAnimationFrame(radiusRafRef.current);
+        radiusRafRef.current = null;
+        return true;
+      }
+      return false;
+    },
+    [applyLiveBorderRadius],
+  );
+
+  stepLiveRadiusRef.current = (nowMs: number) => stepRadiusAt(nowMs, false);
+
+  const tickRadiusSpring = useCallback(
+    (now: number) => {
+      const settled = stepRadiusAt(now, true);
+      if (!settled && radiusRafRef.current !== null) {
+        radiusRafRef.current = window.requestAnimationFrame(tickRadiusSpring);
+      }
+    },
+    [stepRadiusAt],
+  );
+
+  useEffect(() => {
+    const safeTarget = Number.isFinite(borderRadius) ? Math.max(0, borderRadius) : 24;
+    radiusTargetRef.current = safeTarget;
+
+    const reducedMotion = prefersReducedMotionNow();
+
+    if (
+      reducedMotion ||
+      (Math.abs(radiusSpringRef.current.x - safeTarget) < 0.05 &&
+        Math.abs(radiusSpringRef.current.v) < 0.5)
+    ) {
+      if (radiusRafRef.current !== null) {
+        window.cancelAnimationFrame(radiusRafRef.current);
+        radiusRafRef.current = null;
+      }
+      radiusSpringRef.current = { x: safeTarget, v: 0 };
+      applyLiveBorderRadius(safeTarget);
+      return;
+    }
+
+    if (radiusRafRef.current === null) {
+      const pre = stepAnalyticalSpring(
+        radiusSpringRef.current,
+        safeTarget,
+        FIRST_FRAME_PRE_STEP_SEC,
+        { response: 0.28, damping: 1.0, tol: 0.02 },
+      );
+      radiusSpringRef.current = { x: pre.x, v: pre.v };
+      applyLiveBorderRadius(pre.x);
+      if (!pre.settled) {
+        radiusLastTsRef.current = performance.now();
+        radiusRafRef.current = window.requestAnimationFrame(tickRadiusSpring);
+      }
+    }
+  }, [borderRadius, applyLiveBorderRadius, tickRadiusSpring]);
+
+  useEffect(() => {
+    return () => {
+      if (radiusRafRef.current !== null) {
+        window.cancelAnimationFrame(radiusRafRef.current);
+      }
+    };
+  }, []);
+
+  const resolvedTier: LiquidGlassMaterialTier =
+    materialTier ??
+    (surfaceVariant === "chip"
+      ? "regular-small"
+      : surfaceVariant === "popover" || surfaceVariant === "embedded-popover"
+        ? "panel"
+        : "regular");
+  const tierSpec = resolveMaterialTierSpec(resolvedTier);
+  const effectiveBezelWidth = bezelWidth ?? tierSpec.bezelWidth;
+  const effectiveFrostRadius = frostRadius ?? tierSpec.frostRadius;
 
   const [webglStatus, setWebglStatus] = useState<"ready" | "context-lost" | "unavailable">(
     "ready",
   );
-  const [opticalState, setOpticalState] = useState<OpticalBackdropState>({
-    inkMode: "light",
-    avgLuma: 0.22,
-    hasLiveBackdrop: false,
-  });
+  const [opticalState, setOpticalState] = useState<OpticalBackdropState>(() =>
+    getBackdropOpticalSnapshot(),
+  );
 
   // Zero-rerender mouse tracking ref shared with WebGL + non-WebGL CSS spotlight
   const mouseNormRef = useRef<{ x: number; y: number; active: boolean }>({
@@ -265,6 +345,7 @@ export const LiquidGlassSurface: React.FC<LiquidGlassSurfaceProps> = React.memo(
   });
 
   const isLiquidTheme = theme === "liquid-glass";
+  const isFlatTheme = !isLiquidTheme;
   // Keep WebGL canvas mounted on "context-lost" so `webglcontextrestored` can recover.
   const shouldMountWebGL =
     isLiquidTheme &&
@@ -274,7 +355,32 @@ export const LiquidGlassSurface: React.FC<LiquidGlassSurfaceProps> = React.memo(
 
   const isLiveWebGLActive =
     shouldMountWebGL && webglStatus === "ready" && opticalState.hasLiveBackdrop;
-  const isPopoverSurface = surfaceVariant === "popover" && !isLiveWebGLActive;
+  const isLiveWebGLActiveRef = useRef(isLiveWebGLActive);
+  isLiveWebGLActiveRef.current = isLiveWebGLActive;
+
+  const contactContextValue = useMemo<LiquidGlassContactContextValue>(
+    () => ({
+      pressAtClientPoint: (clientX: number, clientY: number) => {
+        if (!isLiveWebGLActiveRef.current) return;
+        const el = containerRef.current;
+        if (!el) return;
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
+        const normX = (clientX - rect.left) / rect.width;
+        const normY = (clientY - rect.top) / rect.height;
+        if (normX < 0 || normX > 1 || normY < 0 || normY > 1) return;
+        contactHandleRef.current?.press(normX, normY);
+      },
+      releaseContact: () => {
+        contactHandleRef.current?.release();
+      },
+      theme,
+    }),
+    [theme],
+  );
+  const isEmbeddedPopover = surfaceVariant === "embedded-popover";
+  const isPopoverSurface =
+    (surfaceVariant === "popover" || isEmbeddedPopover) && !isLiveWebGLActive;
   const popoverVisuals = useMemo(
     () =>
       isPopoverSurface
@@ -284,9 +390,18 @@ export const LiquidGlassSurface: React.FC<LiquidGlassSurfaceProps> = React.memo(
             reducedTransparency,
             highContrast,
             dynamicRim: dynamicPalette?.rim,
+            embedded: isEmbeddedPopover,
           })
         : null,
-    [isPopoverSurface, theme, inkModeOverride, reducedTransparency, highContrast, dynamicPalette?.rim],
+    [
+      isPopoverSurface,
+      isEmbeddedPopover,
+      theme,
+      inkModeOverride,
+      reducedTransparency,
+      highContrast,
+      dynamicPalette?.rim,
+    ],
   );
   const effectiveInkMode: InkMode = isLiveWebGLActive
     ? opticalState.inkMode
@@ -303,6 +418,17 @@ export const LiquidGlassSurface: React.FC<LiquidGlassSurfaceProps> = React.memo(
   useEffect(() => {
     onLiveWebGLChange?.(isLiveWebGLActive);
   }, [isLiveWebGLActive, onLiveWebGLChange]);
+
+  // Keep DOM borderRadius in sync if outer shadow node mounts/unmounts dynamically
+  useLayoutEffect(() => {
+    const cssR = `${liveRadiusRef.current.toFixed(2)}px`;
+    if (containerRef.current) {
+      containerRef.current.style.borderRadius = cssR;
+    }
+    if (outerShadowRef.current) {
+      outerShadowRef.current.style.borderRadius = cssR;
+    }
+  }, [isLiveWebGLActive, enableEdgeBleed]);
 
   const handleOpticalStateChange = useCallback((next: OpticalBackdropState) => {
     setOpticalState((prev) => {
@@ -324,10 +450,35 @@ export const LiquidGlassSurface: React.FC<LiquidGlassSurfaceProps> = React.memo(
     [],
   );
 
+  // Cache bounding rect during pointer hover to avoid forced layout on every mousemove pixel
+  const cachedRectRef = useRef<DOMRect | null>(null);
+  const cachedRectAtRef = useRef<number>(0);
+
+  useEffect(() => {
+    cachedRectRef.current = null;
+  }, [motionNonce, borderRadius]);
+
+  const handleEnter = useCallback<React.MouseEventHandler<HTMLDivElement>>(
+    (e) => {
+      if (containerRef.current) {
+        cachedRectRef.current = containerRef.current.getBoundingClientRect();
+        cachedRectAtRef.current = performance.now();
+      }
+      onMouseEnter?.(e);
+    },
+    [onMouseEnter],
+  );
+
   const handleMouseMove = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
     const el = containerRef.current;
     if (!el) return;
-    const rect = el.getBoundingClientRect();
+    const now = performance.now();
+    let rect = cachedRectRef.current;
+    if (!rect || now - cachedRectAtRef.current > 220) {
+      rect = el.getBoundingClientRect();
+      cachedRectRef.current = rect;
+      cachedRectAtRef.current = now;
+    }
     if (rect.width <= 0 || rect.height <= 0) return;
     const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
     const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
@@ -346,6 +497,7 @@ export const LiquidGlassSurface: React.FC<LiquidGlassSurfaceProps> = React.memo(
 
   const handleLeave = useCallback<React.MouseEventHandler<HTMLDivElement>>(
     (e) => {
+      cachedRectRef.current = null;
       mouseNormRef.current.active = false;
       wakeWebGLDrawRef.current?.(0);
       const spot = spotlightRef.current;
@@ -361,26 +513,62 @@ export const LiquidGlassSurface: React.FC<LiquidGlassSurfaceProps> = React.memo(
     theme === "dynamic" && dynamicPalette ? dynamicPalette.primary : "rgb(125, 211, 252)";
   const tintStrength = theme === "dynamic" ? 0.17 : 0.045;
 
-  // Unclipped outer 4-layer elevation shadow (strictly outside border-box)
+  // Unclipped outer elevation shadow (strictly outside border-box, negative-spread tucked under the bottom belly so transparent glass rims stay crisp and Skia 3σ tails stay inside window padding)
   const outerElevationShadow = useMemo(() => {
     if (popoverVisuals) {
       return popoverVisuals.outerElevationShadow;
     }
+    if (surfaceVariant === "chip") {
+      if (isLiquidTheme) {
+        return effectiveInkMode === "dark"
+          ? "0 4px 10px -4px rgba(15, 23, 42, 0.14), 0 1px 2px -1px rgba(15, 23, 42, 0.08)"
+          : "0 5px 12px -4px rgba(0, 0, 0, 0.30), 0 1px 3px -1px rgba(0, 0, 0, 0.18)";
+      }
+      if (theme === "spotify") {
+        return "0 5px 12px -4px rgba(0, 0, 0, 0.38), 0 1px 3px -1px rgba(0, 0, 0, 0.22)";
+      }
+      return "0 5px 12px -4px rgba(0, 0, 0, 0.32), 0 1px 3px -1px rgba(0, 0, 0, 0.18)";
+    }
     if (isLiveWebGLActive) {
       return effectiveInkMode === "dark"
-        ? "0 14px 32px -6px rgba(15, 23, 42, 0.22), 0 4px 12px -2px rgba(15, 23, 42, 0.13)"
-        : "0 16px 36px -6px rgba(0, 0, 0, 0.52), 0 4px 14px -2px rgba(0, 0, 0, 0.34)";
+        ? "0 8px 18px -6px rgba(15, 23, 42, 0.16), 0 2px 6px -2px rgba(15, 23, 42, 0.08)"
+        : "0 8px 20px -6px rgba(0, 0, 0, 0.36), 0 2px 6px -2px rgba(0, 0, 0, 0.20)";
     }
     if (theme === "spotify") {
-      return "0 14px 30px -6px rgba(0, 0, 0, 0.62), 0 0 18px -6px rgba(29, 185, 84, 0.28)";
+      return "0 8px 18px -6px rgba(0, 0, 0, 0.46), 0 0 12px -5px rgba(29, 185, 84, 0.22)";
     }
-    return "0 16px 36px -6px rgba(0, 0, 0, 0.48), 0 4px 14px -2px rgba(0, 0, 0, 0.30)";
-  }, [popoverVisuals, isLiveWebGLActive, effectiveInkMode, theme]);
+    return "0 8px 20px -6px rgba(0, 0, 0, 0.36), 0 2px 6px -2px rgba(0, 0, 0, 0.20)";
+  }, [popoverVisuals, surfaceVariant, isLiquidTheme, isLiveWebGLActive, effectiveInkMode, theme]);
 
-  // Shell optical styling (SKILL.md §2 4-layer optical tokens when fallback / non-WebGL)
+  // Shell optical styling (SKILL.md §2 4-layer optical tokens when fallback / non-WebGL; flat inner control vars for spotify/dynamic)
   const shellStyles = useMemo<React.CSSProperties>(() => {
+    const flatCssVars: React.CSSProperties | null = isFlatTheme
+      ? ({
+          "--lg-ink-primary": "#ffffff",
+          "--lg-ink-secondary":
+            theme === "spotify" ? "rgba(255, 255, 255, 0.74)" : "rgba(255, 255, 255, 0.80)",
+          "--lg-ink-muted":
+            theme === "spotify" ? "rgba(255, 255, 255, 0.52)" : "rgba(255, 255, 255, 0.58)",
+          "--lg-text-shadow": "none",
+          "--lg-chip-bg": "rgba(255, 255, 255, 0.08)",
+          "--lg-chip-bg-hover": "rgba(255, 255, 255, 0.14)",
+          "--lg-chip-active-bg": "rgba(255, 255, 255, 0.16)",
+          "--lg-chip-border": "rgba(255, 255, 255, 0.08)",
+          "--lg-groove-bg": "rgba(255, 255, 255, 0.06)",
+          "--lg-groove-shadow": "inset 0 0 0 1px rgba(255, 255, 255, 0.06)",
+          "--lg-pill-bg": theme === "spotify" ? "#282828" : "rgba(255, 255, 255, 0.16)",
+          "--lg-pill-rim-top": "transparent",
+          "--lg-pill-rim-bottom": "transparent",
+          "--lg-pill-shadow": "none",
+          "--lg-divider": "rgba(255, 255, 255, 0.08)",
+          "--lg-track-bg": "rgba(255, 255, 255, 0.16)",
+          "--lg-art-ring": "rgba(255, 255, 255, 0.08)",
+        } as React.CSSProperties)
+      : null;
+
     if (popoverVisuals) {
       return {
+        ...flatCssVars,
         background: popoverVisuals.background,
         ...(popoverVisuals.backdropFilter
           ? {
@@ -403,6 +591,7 @@ export const LiquidGlassSurface: React.FC<LiquidGlassSurfaceProps> = React.memo(
 
     if (theme === "spotify") {
       return {
+        ...flatCssVars,
         background: reducedTransparency
           ? "rgba(14, 16, 15, 0.98)"
           : "linear-gradient(164deg, rgba(20, 23, 21, 0.92) 0%, rgba(10, 12, 11, 0.96) 100%)",
@@ -419,6 +608,7 @@ export const LiquidGlassSurface: React.FC<LiquidGlassSurfaceProps> = React.memo(
     if (theme === "dynamic") {
       const rim = dynamicPalette?.rim ?? "rgba(255, 255, 255, 0.24)";
       return {
+        ...flatCssVars,
         background: reducedTransparency
           ? "rgba(16, 18, 26, 0.98)"
           : "linear-gradient(164deg, rgba(22, 24, 34, 0.90) 0%, rgba(12, 14, 22, 0.94) 100%)",
@@ -440,13 +630,40 @@ export const LiquidGlassSurface: React.FC<LiquidGlassSurfaceProps> = React.memo(
     }
 
     // SKILL.md §2: Liquid Glass 4-layer optical specular rims
+    if (effectiveInkMode === "dark") {
+      const perimeter = highContrast
+        ? "rgba(15, 23, 42, 0.55)"
+        : "rgba(15, 23, 42, 0.14)";
+      return {
+        background:
+          "linear-gradient(180deg, rgba(255, 255, 255, 0.72) 0%, rgba(244, 247, 252, 0.62) 100%)",
+        backdropFilter: "blur(14px) saturate(180%)",
+        WebkitBackdropFilter: "blur(14px) saturate(180%)",
+        boxShadow: [
+          "inset 0 1px 0.5px 0 rgba(255, 255, 255, 0.92)",
+          "inset 0 -1px 0.5px 0 rgba(15, 23, 42, 0.08)",
+          `inset 0 0 0 ${highContrast ? "1.5px" : "0.75px"} ${perimeter}`,
+          "inset 0 0 14px 0 rgba(255, 255, 255, 0.35)",
+        ].join(", "),
+      };
+    }
+
     const topRim = "rgba(255, 255, 255, 0.58)";
     const perimeter = highContrast
       ? "rgba(255, 255, 255, 0.78)"
       : "rgba(255, 255, 255, 0.20)";
 
     return {
-      background: "var(--lg-bg)",
+      background:
+        surfaceVariant === "chip" && disableRefraction
+          ? "linear-gradient(180deg, rgba(28, 32, 46, 0.62) 0%, rgba(16, 19, 28, 0.70) 100%)"
+          : "var(--lg-bg)",
+      ...(surfaceVariant === "chip" && disableRefraction
+        ? {
+            backdropFilter: "blur(14px) saturate(180%)",
+            WebkitBackdropFilter: "blur(14px) saturate(180%)",
+          }
+        : {}),
       boxShadow: [
         `inset 0 1px 0.5px 0 ${topRim}`,
         "inset 0 -1px 0.5px 0 var(--lg-rim-bottom)",
@@ -455,6 +672,7 @@ export const LiquidGlassSurface: React.FC<LiquidGlassSurfaceProps> = React.memo(
       ].join(", "),
     };
   }, [
+    isFlatTheme,
     popoverVisuals,
     isLiveWebGLActive,
     effectiveInkMode,
@@ -462,6 +680,8 @@ export const LiquidGlassSurface: React.FC<LiquidGlassSurfaceProps> = React.memo(
     dynamicPalette,
     reducedTransparency,
     highContrast,
+    surfaceVariant,
+    disableRefraction,
   ]);
 
   const dynamicPrimary = dynamicPalette?.primary ?? "rgb(112, 148, 255)";
@@ -471,8 +691,9 @@ export const LiquidGlassSurface: React.FC<LiquidGlassSurfaceProps> = React.memo(
 
   return (
     <div
+      data-theme={theme}
       className={`relative ${wrapperClassName}`}
-      onMouseEnter={onMouseEnter}
+      onMouseEnter={handleEnter}
       onMouseLeave={handleLeave}
       onContextMenu={onContextMenu}
       onWheel={onWheel}
@@ -482,34 +703,43 @@ export const LiquidGlassSurface: React.FC<LiquidGlassSurfaceProps> = React.memo(
       onPointerCancel={onPointerCancel}
       onDragStart={onDragStart}
     >
-      {/* Pure 4-corner unclipped outer elevation shadow */}
-      <motion.div
-        aria-hidden="true"
-        animate={{ borderRadius }}
-        transition={LIQUID_MORPH_SPRING}
-        className="pointer-events-none absolute inset-0 z-0"
-        style={{
-          background: "transparent",
-          boxShadow: outerElevationShadow,
-          transition: "box-shadow 220ms ease",
-        }}
-      />
+      {/* Pure 4-corner unclipped outer elevation shadow (skipped when WebGL2 erfc shadow renders inside bleed) */}
+      {!(isLiveWebGLActive && enableEdgeBleed) && (
+        <div
+          ref={outerShadowRef}
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 z-0"
+          style={{
+            borderRadius: liveRadiusRef.current,
+            background: "transparent",
+            boxShadow: outerElevationShadow,
+            transition: "box-shadow 220ms ease",
+          }}
+        />
+      )}
 
       {/* Unclipped WebGL2 Analytical SDF + Viscous Capillary Bezel Meniscus Engine */}
       {shouldMountWebGL && (
         <LiquidGlassWebGL
           surfaceRef={containerRef}
           borderRadius={borderRadius}
-          bezelWidth={bezelWidth}
+          liveRadiusRef={liveRadiusRef}
+          stepLiveRadiusRef={stepLiveRadiusRef}
+          bezelWidth={effectiveBezelWidth}
           refractStrength={refractionScale}
-          frostRadius={frostRadius}
+          frostRadius={effectiveFrostRadius}
           tintColor={tintColor}
           tintStrength={tintStrength}
+          clearAmount={tierSpec.clearAmount}
+          isCompact={tierSpec.isCompact}
+          veilLight={tierSpec.veilLight}
+          veilDark={tierSpec.veilDark}
           bassPulse={bassPulse}
           spectrumStore={spectrumStore}
           isPlaying={isPlaying}
           mouseNormRef={mouseNormRef}
           wakeDrawRef={wakeWebGLDrawRef}
+          contactHandleRef={contactHandleRef}
           viscousRef={viscousRef}
           enableEdgeBleed={enableEdgeBleed}
           paused={paused}
@@ -530,24 +760,29 @@ export const LiquidGlassSurface: React.FC<LiquidGlassSurfaceProps> = React.memo(
         <LiquidGlass
           aria-hidden="true"
           borderRadius={borderRadius}
-          bezelWidth={bezelWidth}
+          bezelWidth={effectiveBezelWidth}
           refractScale={Math.max(46, refractionScale * 1.45)}
           chromiumBlurPx={1.5}
           chromaticDispersion
           className="pointer-events-none absolute inset-0 z-[1]"
-          style={{ background: "transparent", boxShadow: "none" }}
+          style={{
+            background: "transparent",
+            boxShadow: "none",
+            transition: prefersReducedMotionNow()
+              ? undefined
+              : "border-radius 280ms cubic-bezier(0.22, 1, 0.36, 1)",
+          }}
         />
       )}
 
       {/* Floating Capsule Content Shell */}
-      <motion.div
+      <div
         ref={containerRef}
-        animate={{ borderRadius }}
-        transition={LIQUID_MORPH_SPRING}
         onMouseMove={handleMouseMove}
         data-ink={effectiveInkMode}
+        data-theme={theme}
         className={`liquid-glass-surface relative z-10 overflow-hidden ${isLiveWebGLActive ? "lg-webgl-live" : ""} ${className}`}
-        style={{ ...shellStyles, ...style } as MotionStyle}
+        style={{ borderRadius: liveRadiusRef.current, ...shellStyles, ...style }}
       >
         {/* Oblique Top-Left Specular Sheen & Subtle Ambient Tint when live WebGL2 is inactive */}
         {!isLiveWebGLActive && !reducedTransparency && (
@@ -613,8 +848,10 @@ export const LiquidGlassSurface: React.FC<LiquidGlassSurfaceProps> = React.memo(
         )}
 
         {/* Foreground Content (Always razor-sharp, un-distorted) */}
-        <div className="relative z-10 h-full w-full min-w-0">{children}</div>
-      </motion.div>
+        <LiquidGlassContactContext.Provider value={contactContextValue}>
+          <div className="relative z-10 h-full w-full min-w-0">{children}</div>
+        </LiquidGlassContactContext.Provider>
+      </div>
     </div>
   );
 });
@@ -622,13 +859,18 @@ export const LiquidGlassSurface: React.FC<LiquidGlassSurfaceProps> = React.memo(
 LiquidGlassSurface.displayName = "LiquidGlassSurface";
 
 export { LiquidGlass } from "./LiquidGlass";
+export type { LiquidGlassMaterialTier } from "../utils/appleSpring";
+export type { ContactLightHandle } from "./LiquidGlassWebGL";
 export {
   GlassBeadSlider,
   LiquidGlassButton,
+  LiquidGlassSegmentedControl,
   LiquidGlassSwitch,
 } from "./LiquidGlassControls";
 export type {
   GlassBeadSliderProps,
   LiquidGlassButtonProps,
+  LiquidGlassSegmentedControlProps,
   LiquidGlassSwitchProps,
+  SegmentedOption,
 } from "./LiquidGlassControls";

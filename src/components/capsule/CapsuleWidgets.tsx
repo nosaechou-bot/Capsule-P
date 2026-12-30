@@ -1,34 +1,50 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { motion } from "framer-motion";
+import { motion, useReducedMotion } from "framer-motion";
 import type { InkMode, SpectrumFrame, ThemeMode } from "../../types/ipc";
 import type { SpectrumStore } from "../../hooks/useCapsuleBackend";
 import type { DynamicPalette } from "../../utils/colorExtract";
-import { computeEqBarScales } from "../../utils/capsuleLogic";
+import { computeEqBarScalesInto, computeMarqueeOverflowPx } from "../../utils/capsuleLogic";
 
 /**
  * Smooth scrolling marquee text with right-edge fade mask when content overflows.
+ * Measures an unpadded inner span (avoiding `pr-*` feedback oscillation) and debounces
+ * container resize events so expand/collapse width transitions never restart or jitter text.
  */
 export const MarqueeText: React.FC<{
   text: string;
   className?: string;
 }> = React.memo(({ text, className = "" }) => {
+  const prefersReduced = useReducedMotion();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const textRef = useRef<HTMLSpanElement | null>(null);
   const [overflowPx, setOverflowPx] = useState(0);
 
   useEffect(() => {
-    const check = () => {
+    let debounceTimer: number | null = null;
+    const measure = () => {
       const cw = containerRef.current?.clientWidth ?? 0;
       const tw = textRef.current?.scrollWidth ?? 0;
-      setOverflowPx(tw > cw + 2 ? tw - cw : 0);
+      setOverflowPx((prev) => computeMarqueeOverflowPx(cw, tw, prev));
     };
-    check();
-    const ro = new ResizeObserver(check);
+
+    measure();
+    const ro = new ResizeObserver(() => {
+      if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+      debounceTimer = window.setTimeout(() => {
+        debounceTimer = null;
+        measure();
+      }, 160);
+    });
     if (containerRef.current) ro.observe(containerRef.current);
-    return () => ro.disconnect();
+    return () => {
+      ro.disconnect();
+      if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+    };
   }, [text]);
 
-  const duration = Math.max(4.5, overflowPx / 26);
+  const travelPx = overflowPx + 14;
+  const scrollSec = Math.max(3.6, travelPx / 28);
+  const totalDuration = scrollSec * 2 + 2.8;
 
   return (
     <div
@@ -43,20 +59,25 @@ export const MarqueeText: React.FC<{
           : undefined
       }
     >
-      {overflowPx > 0 ? (
+      {overflowPx > 0 && !prefersReduced ? (
         <motion.span
-          ref={textRef}
-          className="inline-block pr-6"
-          animate={{ x: [0, -(overflowPx + 18), -(overflowPx + 18), 0] }}
+          key={`${text}:${overflowPx}`}
+          className="inline-block"
+          style={{
+            willChange: "transform",
+            backfaceVisibility: "hidden",
+          }}
+          animate={{ x: [0, 0, -travelPx, -travelPx, 0] }}
           transition={{
-            duration: duration + 2.6,
-            times: [0, 0.45, 0.65, 1],
+            duration: totalDuration,
+            times: [0, 0.1, 0.5, 0.6, 1],
             repeat: Infinity,
-            repeatDelay: 1.4,
-            ease: "easeInOut",
+            ease: "linear",
           }}
         >
-          {text}
+          <span ref={textRef} className="inline-block">
+            {text}
+          </span>
         </motion.span>
       ) : (
         <span ref={textRef} className="inline-block">
@@ -69,6 +90,7 @@ export const MarqueeText: React.FC<{
 MarqueeText.displayName = "MarqueeText";
 
 const IDLE_EQ_SCALE = 0.125;
+const REDUCED_MOTION_PLAYING_SCALES = [0.34, 0.62, 0.46, 0.28, 0.52] as const;
 
 /**
  * Delicate real-audio spectrum EQ bars with adaptive ink contrast.
@@ -82,24 +104,23 @@ export const MiniEqBars: React.FC<{
   inkMode: InkMode;
   palette: DynamicPalette;
   count?: number;
-}> = React.memo(({ spectrumStore, isPlaying, theme, inkMode, palette, count = 4 }) => {
+  paused?: boolean;
+}> = React.memo(({ spectrumStore, isPlaying, theme, inkMode, palette, count = 4, paused = false }) => {
+  const reducedMotion = Boolean(useReducedMotion());
   const barRefs = useRef<(HTMLDivElement | null)[]>([]);
   const scalesRef = useRef<number[]>(Array.from({ length: count }, () => IDLE_EQ_SCALE));
 
   const barStyle = useMemo(() => {
     if (theme === "spotify") {
       return {
-        background: "linear-gradient(180deg, #86efac 0%, #1DB954 100%)",
-        glow: "0 0 6px rgba(29, 185, 84, 0.72)",
+        background: "#1DB954",
+        glow: "none",
       };
     }
     if (theme === "dynamic") {
       return {
-        background:
-          inkMode === "dark"
-            ? `linear-gradient(180deg, ${palette.primary} 0%, #0f172a 100%)`
-            : `linear-gradient(180deg, #ffffff 0%, ${palette.primary} 100%)`,
-        glow: inkMode === "dark" ? "none" : `0 0 6px ${palette.glow}`,
+        background: palette.primary,
+        glow: "none",
       };
     }
     if (inkMode === "dark") {
@@ -141,11 +162,19 @@ export const MiniEqBars: React.FC<{
       }
     };
 
-    if (!isPlaying) {
-      for (let i = 0; i < count; i++) {
-        scalesRef.current[i] = IDLE_EQ_SCALE;
+    if (!isPlaying || paused || reducedMotion) {
+      if (!isPlaying) {
+        for (let i = 0; i < count; i++) {
+          scalesRef.current[i] = IDLE_EQ_SCALE;
+        }
+        applyScalesToDom();
+      } else if (reducedMotion) {
+        for (let i = 0; i < count; i++) {
+          scalesRef.current[i] =
+            REDUCED_MOTION_PLAYING_SCALES[i % REDUCED_MOTION_PLAYING_SCALES.length];
+        }
+        applyScalesToDom();
       }
-      applyScalesToDom();
       return;
     }
 
@@ -159,33 +188,42 @@ export const MiniEqBars: React.FC<{
       return m;
     };
 
+    const EQ_FRAME_INTERVAL_MS = 32;
     let rafId: number | null = null;
     let latestFrame: SpectrumFrame = spectrumStore.getSnapshot();
     let lastSignalAt = performance.now();
-    let lastTickAt = performance.now();
+    let lastTickAt = performance.now() - EQ_FRAME_INTERVAL_MS;
+    const idleTargets = new Float32Array(count);
+    const pooledBuf = new Float32Array(count);
+    const targetsBuf = new Float32Array(count);
 
     const tick = (now: number) => {
       rafId = null;
-      if (typeof document !== "undefined" && document.hidden) return;
+      if (paused || (typeof document !== "undefined" && document.hidden)) return;
+
+      if (now - lastTickAt < EQ_FRAME_INTERVAL_MS) {
+        rafId = window.requestAnimationFrame(tick);
+        return;
+      }
 
       const dt = Math.min(0.064, Math.max(0.001, (now - lastTickAt) / 1000));
       lastTickAt = now;
 
       const peak = maxBarEnergy(latestFrame);
-      let targets: number[];
+      let targets: Float32Array;
       if (peak > 0.002) {
         lastSignalAt = now;
-        targets = computeEqBarScales(latestFrame.bars, count);
+        targets = computeEqBarScalesInto(latestFrame.bars, count, pooledBuf, targetsBuf);
       } else if (now - lastSignalAt >= 280) {
-        targets = new Array<number>(count);
         for (let i = 0; i < count; i++) {
           const phase = now * 0.0042 + i * 1.35;
           const wave =
             0.5 + 0.5 * (0.65 * Math.sin(phase) + 0.35 * Math.cos(phase * 1.618 + i));
-          targets[i] = 0.14 + wave * 0.14;
+          idleTargets[i] = 0.14 + wave * 0.14;
         }
+        targets = idleTargets;
       } else {
-        targets = computeEqBarScales(latestFrame.bars, count);
+        targets = computeEqBarScalesInto(latestFrame.bars, count, pooledBuf, targetsBuf);
       }
 
       for (let i = 0; i < count; i++) {
@@ -201,15 +239,15 @@ export const MiniEqBars: React.FC<{
     };
 
     const startLoop = () => {
-      if (typeof document !== "undefined" && document.hidden) return;
+      if (paused || (typeof document !== "undefined" && document.hidden)) return;
       if (rafId === null) {
-        lastTickAt = performance.now();
+        lastTickAt = performance.now() - EQ_FRAME_INTERVAL_MS;
         rafId = window.requestAnimationFrame(tick);
       }
     };
 
     const handleVisibilityChange = () => {
-      if (typeof document !== "undefined" && document.hidden) {
+      if (paused || (typeof document !== "undefined" && document.hidden)) {
         if (rafId !== null) {
           window.cancelAnimationFrame(rafId);
           rafId = null;
@@ -242,7 +280,7 @@ export const MiniEqBars: React.FC<{
       }
       if (rafId !== null) window.cancelAnimationFrame(rafId);
     };
-  }, [spectrumStore, isPlaying, count]);
+  }, [spectrumStore, isPlaying, count, paused, reducedMotion]);
 
   return (
     <div className="flex h-[24px] items-end gap-[2.5px]" aria-hidden="true">
@@ -264,126 +302,3 @@ export const MiniEqBars: React.FC<{
   );
 });
 MiniEqBars.displayName = "MiniEqBars";
-
-const IDLE_WAVE_FALLBACK = Array<number>(48).fill(0);
-
-function buildWaveformPath(
-  wave: number[],
-  isPlaying: boolean,
-  width: number,
-  height: number,
-): string {
-  const pts = wave.length >= 8 ? wave : IDLE_WAVE_FALLBACK;
-  const n = pts.length;
-  const midY = height * 0.5;
-  const amp = isPlaying ? height * 0.42 : 0.6;
-  const invN = 1 / (n - 1);
-
-  if (n < 2) return `M 0 ${midY} L ${width} ${midY}`;
-
-  let prevX = 0;
-  let prevY = midY;
-  let d = `M 0.0 ${midY.toFixed(1)}`;
-
-  for (let i = 1; i < n; i++) {
-    const t = i * invN;
-    const x = t * width;
-    const win = Math.sin(t * Math.PI);
-    const sample = pts[i];
-    const clamped = sample < -1 ? -1 : sample > 1 ? 1 : sample;
-    const y = midY - clamped * amp * win;
-    const mx = (prevX + x) * 0.5;
-    const my = (prevY + y) * 0.5;
-    d += ` Q ${prevX.toFixed(1)} ${prevY.toFixed(1)}, ${mx.toFixed(1)} ${my.toFixed(1)}`;
-    prevX = x;
-    prevY = y;
-  }
-  d += ` L ${prevX.toFixed(1)} ${prevY.toFixed(1)}`;
-  return d;
-}
-
-/**
- * Fluid SVG oscilloscope waveform for `pulse` mode.
- * Subscribes directly to `spectrumStore` and updates SVG `<path>` attributes inside rAF
- * with zero React re-renders.
- */
-export const PulseWaveformSvg: React.FC<{
-  spectrumStore: SpectrumStore;
-  isPlaying: boolean;
-  strokeColor: string;
-  glowColor: string;
-  width?: number;
-  height?: number;
-}> = React.memo(({ spectrumStore, isPlaying, strokeColor, glowColor, width = 280, height = 34 }) => {
-  const glowPathRef = useRef<SVGPathElement | null>(null);
-  const strokePathRef = useRef<SVGPathElement | null>(null);
-
-  const idlePath = useMemo(
-    () => buildWaveformPath(IDLE_WAVE_FALLBACK, false, width, height),
-    [width, height],
-  );
-
-  useEffect(() => {
-    const applyPath = (d: string) => {
-      glowPathRef.current?.setAttribute("d", d);
-      strokePathRef.current?.setAttribute("d", d);
-    };
-
-    if (!isPlaying) {
-      applyPath(idlePath);
-      return;
-    }
-
-    let rafId: number | null = null;
-    let latestFrame: SpectrumFrame | null = spectrumStore.getSnapshot();
-
-    const flush = () => {
-      rafId = null;
-      if (!latestFrame) return;
-      applyPath(buildWaveformPath(latestFrame.wave, true, width, height));
-    };
-
-    flush();
-
-    const unsubscribe = spectrumStore.subscribe((frame) => {
-      latestFrame = frame;
-      if (rafId === null) {
-        rafId = window.requestAnimationFrame(flush);
-      }
-    });
-
-    return () => {
-      unsubscribe();
-      if (rafId !== null) window.cancelAnimationFrame(rafId);
-    };
-  }, [spectrumStore, isPlaying, width, height, idlePath]);
-
-  return (
-    <svg
-      width={width}
-      height={height}
-      viewBox={`0 0 ${width} ${height}`}
-      className="w-full overflow-visible"
-      aria-hidden="true"
-    >
-      <path
-        ref={glowPathRef}
-        d={idlePath}
-        fill="none"
-        stroke={glowColor}
-        strokeWidth={isPlaying ? 5 : 2}
-        strokeLinecap="round"
-        style={{ filter: "blur(3.5px)", opacity: isPlaying ? 0.68 : 0.28 }}
-      />
-      <path
-        ref={strokePathRef}
-        d={idlePath}
-        fill="none"
-        stroke={strokeColor}
-        strokeWidth={isPlaying ? 2.1 : 1.4}
-        strokeLinecap="round"
-      />
-    </svg>
-  );
-});
-PulseWaveformSvg.displayName = "PulseWaveformSvg";

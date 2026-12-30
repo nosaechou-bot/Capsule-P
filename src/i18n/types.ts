@@ -27,7 +27,6 @@ export interface I18nStrings {
       position: string;
       mixer: string;
       eq: string;
-      microhud: string;
       fun: string;
       system: string;
     };
@@ -53,8 +52,6 @@ export interface I18nStrings {
     modes: {
       compact: { name: string; desc: string };
       expanded: { name: string; desc: string };
-      strip: { name: string; desc: string };
-      pulse: { name: string; desc: string };
     };
     pauseSleepTitle: string;
     pauseSleepDesc: string;
@@ -63,6 +60,8 @@ export interface I18nStrings {
     backdropRefreshTitle: string;
     backdropRefreshDesc: string;
     backdropRefreshAuto: (hz: number | null) => string;
+    allowScreenCaptureTitle: string;
+    allowScreenCaptureDesc: string;
   };
   position: {
     title: string;
@@ -113,6 +112,34 @@ export interface I18nStrings {
       lateNight: { label: string; desc: string };
       default: { label: string; desc: string };
     };
+    saveCurrentPreset: string;
+    newPreset: string;
+    customPresetsLabel: string;
+    editedBadge: string;
+    editPresetTitle: string;
+    newPresetTitle: string;
+    editBuiltinTitle: (name: string) => string;
+    presetNameLabel: string;
+    presetNamePlaceholder: string;
+    presetMasterLabel: string;
+    presetAppRulesLabel: string;
+    presetNoAppRules: string;
+    presetQuickAddActive: string;
+    presetAppInputPlaceholder: string;
+    presetCaptureLive: string;
+    presetSave: string;
+    presetDelete: string;
+    presetResetDefault: string;
+    presetSummary: (masterPct: number, appCount: number) => string;
+    presetDefaultNewName: (index: number) => string;
+    presetStatus: {
+      saved: (name: string) => string;
+      deleted: (name: string) => string;
+      reset: (name: string) => string;
+      savedPreview: (name: string) => string;
+      nameRequired: string;
+      failed: (err: string) => string;
+    };
     appsSection: string;
     noActiveApps: string;
     mute: string;
@@ -142,18 +169,31 @@ export interface I18nStrings {
     apoOpenBrowserFallback: (url: string) => string;
     apoOpenBrowserError: (err: string, url: string) => string;
     presetsSection: string;
+    customPresetsLabel: string;
     presetLabels: Record<string, string>;
     customPresetName: string;
+    saveAsPreset: string;
+    savePresetPlaceholder: string;
+    savePresetConfirm: string;
+    deletePresetTitle: string;
     bandsSection: string;
     applyCurve: string;
     preampLabel: string;
     perAppSection: string;
     perAppDesc: string;
+    perAppQuickAddLabel: string;
     perAppPlaceholder: string;
     perAppPresetAria: string;
     perAppAppPresetAria: (app: string) => string;
     perAppEmpty: string;
     perAppRemoveTitle: string;
+    perAppEditCurve: string;
+    perAppEditingCurve: string;
+    perAppCustomBadge: string;
+    perAppCustomPresetName: (app: string) => string;
+    perAppEditorTitle: (app: string) => string;
+    perAppResetFlat: string;
+    perAppSaveCurve: string;
     status: {
       previewPreset: (name: string) => string;
       appliedPreset: (name: string) => string;
@@ -165,17 +205,14 @@ export interface I18nStrings {
       enabled: string;
       disabled: string;
       toggleFailed: (err: string) => string;
-    };
-  };
-  microHud: {
-    title: string;
-    enableTitle: string;
-    enableDesc: string;
-    defaultWidgetSection: string;
-    widgets: {
-      clock: { name: string; desc: string };
-      pomodoro: { name: string; desc: string };
-      mixer: { name: string; desc: string };
+      presetNameRequired: string;
+      presetSaved: (name: string) => string;
+      presetSavedPreview: (name: string) => string;
+      presetDeleted: (name: string) => string;
+      presetSaveFailed: (err: string) => string;
+      presetDeleteFailed: (err: string) => string;
+      perAppCurveSaved: (app: string) => string;
+      perAppCurveApplied: (app: string) => string;
     };
   };
   fun: {
@@ -188,6 +225,16 @@ export interface I18nStrings {
       flick: { title: string; desc: string };
       wheel: { title: string; desc: string };
     };
+    modulesSection: string;
+    dropShelfTitle: string;
+    hardwareMonitorTitle: string;
+    weeklyRecapTitle: string;
+    miniRpgTitle: string;
+    devModulesSection: string;
+    devModeCloseButton: string;
+    devUnlockProgress: (remaining: number) => string;
+    devModeUnlockedToast: string;
+    devModeAlreadyUnlockedToast: string;
   };
   system: {
     title: string;
@@ -235,6 +282,8 @@ export interface I18nStrings {
     switchSource: string;
     sourceTitle: (name: string) => string;
     seekAria: string;
+    liveBadge: string;
+    seekUnavailable: string;
     masterVolume: string;
     masterMuteTitle: string;
     openSettings: string;
@@ -271,13 +320,47 @@ export interface I18nStrings {
       dateLocale: string;
       clock: string;
       pomodoro: string;
+      stopwatch: string;
       volume: string;
       start: string;
       pause: string;
       reset: string;
       focusLabel: string;
       breakLabel: string;
+      focusDuration: string;
+      breakDuration: string;
+      adjustDurations: string;
+      switchPhaseTitle: string;
+      stopwatchRunning: string;
+      stopwatchPaused: string;
+      stopwatchReady: string;
       quickVolumeAria: string;
     };
+    weeklyRecap: {
+      ariaLabel: string;
+      copyAria: string;
+      closeAria: string;
+      clearAria: string;
+      clearConfirmAria: string;
+      totalListen: string;
+      focus: string;
+      plays: string;
+      weekdays: [string, string, string, string, string, string, string];
+      timeSlots: [string, string, string, string];
+      tracksTab: string;
+      artistsTab: string;
+      emptyTitle: string;
+      emptyDesc: string;
+    };
+  };
+  dropShelf: {
+    emptyHint: string;
+    dropActiveHint: string;
+    pasteTooltip: string;
+    clearAllTooltip: string;
+    openTooltip: string;
+    copyTooltip: string;
+    clipboardEmpty: string;
+    removeLabel: (label: string) => string;
   };
 }

@@ -1,17 +1,21 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import {
   Palette,
   LayoutGrid,
   Sliders,
   AudioWaveform,
-  Clock,
   Sparkles,
   Settings as SettingsIcon,
   Globe,
   Check,
 } from "lucide-react";
+import {
+  LIQUID_PILL_SPRING,
+  LIQUID_POPOVER_SPRING,
+} from "./liquid-glass/liquidGlassContext";
 import {
   AppSettings,
   AudioDeviceItem,
@@ -27,12 +31,22 @@ import { mergeEqPresets } from "../utils/capsuleLogic";
 import { createVolumeIpcScheduler } from "../utils/volumeThrottle";
 import { TabId } from "./settings/SettingsShared";
 import { AppearanceTab } from "./settings/AppearanceTab";
-import { PositionTab } from "./settings/PositionTab";
-import { MixerTab } from "./settings/MixerTab";
-import { EqTab } from "./settings/EqTab";
-import { MicroHudTab } from "./settings/MicroHudTab";
-import { FunTab } from "./settings/FunTab";
-import { SystemTab } from "./settings/SystemTab";
+
+const PositionTab = lazy(() =>
+  import("./settings/PositionTab").then((m) => ({ default: m.PositionTab })),
+);
+const MixerTab = lazy(() =>
+  import("./settings/MixerTab").then((m) => ({ default: m.MixerTab })),
+);
+const EqTab = lazy(() =>
+  import("./settings/EqTab").then((m) => ({ default: m.EqTab })),
+);
+const FunTab = lazy(() =>
+  import("./settings/FunTab").then((m) => ({ default: m.FunTab })),
+);
+const SystemTab = lazy(() =>
+  import("./settings/SystemTab").then((m) => ({ default: m.SystemTab })),
+);
 
 interface SettingsViewProps {
   settings: AppSettings;
@@ -44,28 +58,27 @@ interface SettingsViewProps {
 
 const NAV_GROUPS: {
   groupKey: "general" | "audio" | "extras";
-  items: { id: TabId; icon: typeof Palette }[];
+  items: { id: TabId; icon: typeof Palette; activeBadgeClass: string }[];
 }[] = [
   {
     groupKey: "general",
     items: [
-      { id: "appearance", icon: Palette },
-      { id: "position", icon: LayoutGrid },
+      { id: "appearance", icon: Palette, activeBadgeClass: "bg-[#0A84FF] text-white" },
+      { id: "position", icon: LayoutGrid, activeBadgeClass: "bg-[#5E5CE6] text-white" },
     ],
   },
   {
     groupKey: "audio",
     items: [
-      { id: "mixer", icon: Sliders },
-      { id: "eq", icon: AudioWaveform },
+      { id: "mixer", icon: Sliders, activeBadgeClass: "bg-[#FF375F] text-white" },
+      { id: "eq", icon: AudioWaveform, activeBadgeClass: "bg-[#BF5AF2] text-white" },
     ],
   },
   {
     groupKey: "extras",
     items: [
-      { id: "microhud", icon: Clock },
-      { id: "fun", icon: Sparkles },
-      { id: "system", icon: SettingsIcon },
+      { id: "fun", icon: Sparkles, activeBadgeClass: "bg-[#30D158] text-white" },
+      { id: "system", icon: SettingsIcon, activeBadgeClass: "bg-[#8E8E93] text-white" },
     ],
   },
 ];
@@ -78,9 +91,139 @@ export default function SettingsView({
   onResetSettings,
 }: SettingsViewProps) {
   const t = useI18n(settings.language);
+  const reducedMotion = Boolean(useReducedMotion());
   const [activeTab, setActiveTab] = useState<TabId>("appearance");
   const [langMenuOpen, setLangMenuOpen] = useState(false);
   const langMenuRef = useRef<HTMLDivElement | null>(null);
+  const mainScrollRef = useRef<HTMLElement | null>(null);
+  const [tabContentEl, setTabContentEl] = useState<HTMLDivElement | null>(null);
+  const [mainDissolveClass, setMainDissolveClass] = useState("");
+  const devClickCountRef = useRef(0);
+  const devClickResetTimerRef = useRef<number | null>(null);
+  const devHintTimerRef = useRef<number | null>(null);
+  const [devUnlockHint, setDevUnlockHint] = useState<string | null>(null);
+
+  const syncMainScrollDissolve = useCallback(() => {
+    const el = mainScrollRef.current;
+    if (!el) {
+      setMainDissolveClass("");
+      return;
+    }
+    const maxScroll = el.scrollHeight - el.clientHeight;
+    if (maxScroll <= 4) {
+      setMainDissolveClass("");
+      return;
+    }
+    const canTop = el.scrollTop > 4;
+    const canBottom = el.scrollTop < maxScroll - 4;
+    const next =
+      canTop && canBottom
+        ? "lg-scroll-dissolve-both"
+        : canTop
+          ? "lg-scroll-dissolve-top"
+          : canBottom
+            ? "lg-scroll-dissolve-bottom"
+            : "";
+    setMainDissolveClass((prev) => (prev === next ? prev : next));
+  }, []);
+
+  useEffect(() => {
+    const el = mainScrollRef.current;
+    if (el) el.scrollTop = 0;
+  }, [activeTab]);
+
+  useEffect(() => {
+    const scrollEl = mainScrollRef.current;
+    const raf = window.requestAnimationFrame(syncMainScrollDissolve);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(syncMainScrollDissolve);
+      if (scrollEl) ro.observe(scrollEl);
+      if (tabContentEl) ro.observe(tabContentEl);
+    }
+    return () => {
+      window.cancelAnimationFrame(raf);
+      ro?.disconnect();
+    };
+  }, [activeTab, tabContentEl, syncMainScrollDissolve]);
+
+  useEffect(() => {
+    return () => {
+      if (devClickResetTimerRef.current !== null) {
+        window.clearTimeout(devClickResetTimerRef.current);
+      }
+      if (devHintTimerRef.current !== null) {
+        window.clearTimeout(devHintTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!settings.devModeUnlocked) {
+      if (devHintTimerRef.current !== null) {
+        window.clearTimeout(devHintTimerRef.current);
+        devHintTimerRef.current = null;
+      }
+      setDevUnlockHint((prev) =>
+        prev === t.fun.devModeUnlockedToast ||
+        prev === t.fun.devModeAlreadyUnlockedToast
+          ? null
+          : prev,
+      );
+    }
+  }, [
+    settings.devModeUnlocked,
+    t.fun.devModeAlreadyUnlockedToast,
+    t.fun.devModeUnlockedToast,
+  ]);
+
+  const showDevHint = useCallback((msg: string, durationMs = 2200) => {
+    setDevUnlockHint(msg);
+    if (devHintTimerRef.current !== null) {
+      window.clearTimeout(devHintTimerRef.current);
+    }
+    devHintTimerRef.current = window.setTimeout(() => {
+      setDevUnlockHint(null);
+      devHintTimerRef.current = null;
+    }, durationMs);
+  }, []);
+
+  const handleServiceStatusClick = useCallback(() => {
+    if (settings.devModeUnlocked) {
+      showDevHint(t.fun.devModeAlreadyUnlockedToast, 1600);
+      return;
+    }
+
+    if (devClickResetTimerRef.current !== null) {
+      window.clearTimeout(devClickResetTimerRef.current);
+    }
+    devClickCountRef.current += 1;
+    const count = devClickCountRef.current;
+
+    if (count >= 10) {
+      devClickCountRef.current = 0;
+      devClickResetTimerRef.current = null;
+      void onUpdateSettings({ devModeUnlocked: true });
+      showDevHint(t.fun.devModeUnlockedToast, 2800);
+      return;
+    }
+
+    if (count >= 5) {
+      showDevHint(t.fun.devUnlockProgress(10 - count), 1800);
+    }
+
+    devClickResetTimerRef.current = window.setTimeout(() => {
+      devClickCountRef.current = 0;
+      devClickResetTimerRef.current = null;
+    }, 2500);
+  }, [
+    onUpdateSettings,
+    settings.devModeUnlocked,
+    showDevHint,
+    t.fun.devModeAlreadyUnlockedToast,
+    t.fun.devModeUnlockedToast,
+    t.fun.devUnlockProgress,
+  ]);
 
   useEffect(() => {
     if (!langMenuOpen) return;
@@ -105,6 +248,8 @@ export default function SettingsView({
 
   // Audio Mixer state
   const [masterVolume, setMasterVolume] = useState<number>(1);
+  const [masterMuted, setMasterMuted] = useState<boolean>(false);
+  const masterMutedRef = useRef<boolean>(false);
   const [sessions, setSessions] = useState<AudioSessionItem[]>([]);
   const sessionsRef = useRef<AudioSessionItem[]>([]);
   const volumeSchedulerRef = useRef(
@@ -137,8 +282,9 @@ export default function SettingsView({
   const loadAudioData = useCallback(async () => {
     setRefreshingAudio(true);
     try {
-      const [vol, sess, devs, presets, media] = await Promise.allSettled([
+      const [vol, mutedRes, sess, devs, presets, media] = await Promise.allSettled([
         invoke<number>("get_master_volume"),
+        invoke<boolean>("get_master_mute"),
         invoke<AudioSessionItem[]>("get_audio_sessions"),
         invoke<AudioDeviceItem[]>("get_audio_devices"),
         invoke<MixerPreset[]>("get_mixer_presets"),
@@ -146,6 +292,10 @@ export default function SettingsView({
       ]);
       if (vol.status === "fulfilled" && typeof vol.value === "number") {
         setMasterVolume(vol.value);
+      }
+      if (mutedRes.status === "fulfilled" && typeof mutedRes.value === "boolean") {
+        masterMutedRef.current = mutedRes.value;
+        setMasterMuted(mutedRes.value);
       }
       if (sess.status === "fulfilled" && Array.isArray(sess.value)) {
         sessionsRef.current = sess.value;
@@ -214,6 +364,17 @@ export default function SettingsView({
       if (Array.isArray(event.payload)) {
         sessionsRef.current = event.payload;
         setSessions(event.payload);
+        setKnownApps((prev) => {
+          const next = new Set(prev);
+          let changed = false;
+          for (const s of event.payload) {
+            if (s.name && !next.has(s.name)) {
+              next.add(s.name);
+              changed = true;
+            }
+          }
+          return changed ? Array.from(next) : prev;
+        });
       }
     })
       .then((unlisten) => {
@@ -231,9 +392,9 @@ export default function SettingsView({
     };
   }, [loadAudioData, loadEqData]);
 
-  // Refresh audio devices & sessions on entering mixer tab (sessions stay live via IPC events)
+  // Refresh audio devices & sessions on entering mixer or eq tab (sessions stay live via IPC events)
   useEffect(() => {
-    if (activeTab !== "mixer") return;
+    if (activeTab !== "mixer" && activeTab !== "eq") return;
     loadAudioData();
   }, [activeTab, loadAudioData]);
 
@@ -248,7 +409,19 @@ export default function SettingsView({
   const handleMasterVolumeChange = useCallback((val: number) => {
     const clamped = Math.max(0, Math.min(1, val));
     setMasterVolume(clamped);
+    if (masterMutedRef.current && clamped > 0.001) {
+      masterMutedRef.current = false;
+      setMasterMuted(false);
+      invoke("set_master_mute", { muted: false }).catch(() => {});
+    }
     volumeSchedulerRef.current.scheduleMaster(clamped);
+  }, []);
+
+  const handleToggleMasterMute = useCallback(() => {
+    const nextMuted = !masterMutedRef.current;
+    masterMutedRef.current = nextMuted;
+    setMasterMuted(nextMuted);
+    invoke("set_master_mute", { muted: nextMuted }).catch(() => {});
   }, []);
 
   const handleSessionVolumeChange = useCallback((sessionId: string, val: number) => {
@@ -385,12 +558,114 @@ export default function SettingsView({
     }
   };
 
+  const handleSaveEqPreset = async (preset: EqPreset) => {
+    setEqStatusMsg(null);
+    setEditingBands([...preset.bands]);
+    setEditingPreamp(preset.preampDb);
+    setEqPresets((prev) => {
+      const exists = prev.some((p) => p.id === preset.id);
+      return exists
+        ? prev.map((p) => (p.id === preset.id ? preset : p))
+        : [...prev, preset];
+    });
+    await onUpdateSettings({ eqActivePresetId: preset.id });
+    if (!isBackendConnected) {
+      setEqStatusMsg(t.eq.status.presetSavedPreview(preset.name));
+      return;
+    }
+    try {
+      await invoke("save_eq_preset", { preset });
+      const remote = await invoke<EqPreset[]>("get_eq_presets").catch(() => null);
+      if (Array.isArray(remote)) {
+        setEqPresets(mergeEqPresets(remote));
+      }
+      if (eqApoInstalled && settings.eqApoEnabled) {
+        await invoke("apply_eq_preset", { preset }).catch(() => {});
+      }
+      setEqStatusMsg(t.eq.status.presetSaved(preset.name));
+    } catch (err) {
+      setEqStatusMsg(t.eq.status.presetSaveFailed(String(err)));
+    }
+  };
+
+  const handleDeleteEqPreset = async (presetId: string) => {
+    setEqStatusMsg(null);
+    const target = eqPresets.find((p) => p.id === presetId);
+    const targetName = target?.name ?? presetId;
+    if (isBackendConnected) {
+      try {
+        await invoke("delete_eq_preset", { presetId });
+        const remote = await invoke<EqPreset[]>("get_eq_presets").catch(() => null);
+        if (Array.isArray(remote)) {
+          setEqPresets(mergeEqPresets(remote));
+        } else {
+          setEqPresets((prev) => prev.filter((p) => p.id !== presetId));
+        }
+      } catch (err) {
+        setEqStatusMsg(t.eq.status.presetDeleteFailed(String(err)));
+        return;
+      }
+    } else {
+      setEqPresets((prev) => prev.filter((p) => p.id !== presetId));
+    }
+
+    const patch: Partial<AppSettings> = {};
+    if (settings.eqActivePresetId === presetId) {
+      const flat =
+        eqPresets.find((p) => p.id === "flat") ?? BUILTIN_EQ_PRESETS[0];
+      patch.eqActivePresetId = flat.id;
+      setEditingBands([...flat.bands]);
+      setEditingPreamp(flat.preampDb);
+      if (isBackendConnected && eqApoInstalled && settings.eqApoEnabled) {
+        await invoke("apply_eq_preset", { preset: flat }).catch(() => {});
+      }
+    }
+
+    let perAppChanged = false;
+    const nextPerApp: Record<string, string> = {};
+    for (const [app, pid] of Object.entries(settings.eqPerAppPresets)) {
+      if (pid === presetId) {
+        nextPerApp[app] = "flat";
+        perAppChanged = true;
+      } else {
+        nextPerApp[app] = pid;
+      }
+    }
+    if (perAppChanged) {
+      patch.eqPerAppPresets = nextPerApp;
+    }
+    if (Object.keys(patch).length > 0) {
+      await onUpdateSettings(patch);
+    }
+    setEqStatusMsg(t.eq.status.presetDeleted(targetName));
+  };
+
+  const applyPerAppEqIfActive = async (app: string): Promise<boolean> => {
+    if (!isBackendConnected || !eqApoInstalled || !settings.eqApoEnabled) {
+      return false;
+    }
+    const media = await invoke<MediaState>("get_media_state").catch(() => null);
+    const activeName = media?.sourceName?.trim() ?? "";
+    const appLower = app.trim().toLowerCase();
+    const activeLower = activeName.toLowerCase();
+    if (
+      !activeName ||
+      !appLower ||
+      (activeLower !== appLower && !activeLower.includes(appLower))
+    ) {
+      return false;
+    }
+    await invoke("apply_eq_for_app", { appName: activeName }).catch(() => {});
+    return true;
+  };
+
   const handleAddPerAppEq = async (app: string, presetId: string) => {
     const nextMap = {
       ...settings.eqPerAppPresets,
       [app]: presetId,
     };
     await onUpdateSettings({ eqPerAppPresets: nextMap });
+    await applyPerAppEqIfActive(app);
   };
 
   const handleUpdatePerAppEq = async (app: string, presetId: string) => {
@@ -399,12 +674,61 @@ export default function SettingsView({
       [app]: presetId,
     };
     await onUpdateSettings({ eqPerAppPresets: nextMap });
+    await applyPerAppEqIfActive(app);
+  };
+
+  const handleSavePerAppCustomEq = async (app: string, preset: EqPreset) => {
+    setEqStatusMsg(null);
+    setEqPresets((prev) => {
+      const exists = prev.some((p) => p.id === preset.id);
+      return exists
+        ? prev.map((p) => (p.id === preset.id ? preset : p))
+        : [...prev, preset];
+    });
+    const nextMap = {
+      ...settings.eqPerAppPresets,
+      [app]: preset.id,
+    };
+    if (!isBackendConnected) {
+      await onUpdateSettings({ eqPerAppPresets: nextMap });
+      setEqStatusMsg(t.eq.status.perAppCurveSaved(app));
+      return;
+    }
+    try {
+      await invoke("save_eq_preset", { preset });
+      await onUpdateSettings({ eqPerAppPresets: nextMap });
+      const remote = await invoke<EqPreset[]>("get_eq_presets").catch(() => null);
+      if (Array.isArray(remote)) {
+        setEqPresets(mergeEqPresets(remote));
+      }
+      const applied = await applyPerAppEqIfActive(app);
+      setEqStatusMsg(
+        applied
+          ? t.eq.status.perAppCurveApplied(app)
+          : t.eq.status.perAppCurveSaved(app),
+      );
+    } catch (err) {
+      setEqStatusMsg(t.eq.status.presetSaveFailed(String(err)));
+    }
   };
 
   const handleRemovePerAppEq = async (app: string) => {
+    const removedPresetId = settings.eqPerAppPresets[app];
     const nextMap = { ...settings.eqPerAppPresets };
     delete nextMap[app];
     await onUpdateSettings({ eqPerAppPresets: nextMap });
+    if (
+      removedPresetId &&
+      removedPresetId.startsWith("app-") &&
+      !Object.values(nextMap).includes(removedPresetId)
+    ) {
+      setEqPresets((prev) => prev.filter((p) => p.id !== removedPresetId));
+      if (isBackendConnected) {
+        await invoke("delete_eq_preset", { presetId: removedPresetId }).catch(
+          () => {},
+        );
+      }
+    }
   };
 
   const handleToggleWaterdrop = async (enabled: boolean) => {
@@ -452,19 +776,19 @@ export default function SettingsView({
     "繁體中文";
 
   return (
-    <div className="flex h-full w-full overflow-hidden text-zinc-100">
-      {/* Left Sidebar */}
-      <aside className="mica-sidebar flex w-52 shrink-0 flex-col justify-between p-3">
+    <div className="flex h-full w-full overflow-hidden bg-[#0A0A0C] text-[#FAFBFF]">
+      {/* Left Floating Rounded Liquid Glass Sidebar */}
+      <aside className="mica-sidebar my-2.5 ml-2.5 flex w-[212px] shrink-0 flex-col justify-between rounded-[16px] p-3">
         <div>
-          <div className="mb-4 flex items-center gap-2.5 px-2.5 pt-1">
+          <div className="mb-4 flex items-center gap-2.5 px-2 pt-1">
             <div className="flex h-7 w-7 items-center justify-center rounded-lg border border-white/20 bg-gradient-to-br from-sky-400/30 via-indigo-400/20 to-emerald-400/25 shadow-inner">
               <div className="h-2.5 w-4 rounded-full bg-white/90 shadow-[0_0_8px_rgba(255,255,255,0.8)]" />
             </div>
             <div>
-              <div className="text-sm font-semibold tracking-tight text-white">
+              <div className="text-[13px] font-semibold tracking-tight text-[#FAFBFF]">
                 Capsule_P
               </div>
-              <div className="text-[10px] text-zinc-400">
+              <div className="text-[10px] text-[#98989D]">
                 {t.settingsShell.subtitle}
               </div>
             </div>
@@ -473,7 +797,7 @@ export default function SettingsView({
           <nav className="space-y-3.5">
             {NAV_GROUPS.map((group) => (
               <div key={group.groupKey}>
-                <div className="mb-1 px-2.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                <div className="mb-1 px-2 text-[10px] font-semibold uppercase tracking-[0.04em] text-[#98989D]/75">
                   {t.settingsShell.navGroups[group.groupKey]}
                 </div>
                 <div className="space-y-0.5">
@@ -485,23 +809,31 @@ export default function SettingsView({
                         key={item.id}
                         type="button"
                         onClick={() => setActiveTab(item.id)}
-                        className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium transition-all ${
+                        className={`relative flex w-full items-center gap-2.5 rounded-[9px] px-2 py-1.5 text-left text-[12px] font-medium transition-colors ${
                           active
-                            ? "bg-white/[0.12] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]"
-                            : "text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200"
+                            ? "text-[#FAFBFF]"
+                            : "text-[#98989D] hover:bg-white/[0.05] hover:text-[#FAFBFF]"
                         }`}
                       >
-                        <Icon
-                          className={`h-3.5 w-3.5 shrink-0 ${
-                            active ? "text-sky-400" : "text-zinc-400"
+                        {active && (
+                          <motion.span
+                            layoutId="settings-sidebar-active-bg"
+                            transition={reducedMotion ? { duration: 0 } : LIQUID_PILL_SPRING}
+                            className="pointer-events-none absolute inset-0 -z-10 rounded-[9px] bg-white/[0.11] shadow-[inset_0_0.5px_0_rgba(255,255,255,0.16)]"
+                          />
+                        )}
+                        <span
+                          className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-[6px] transition-colors ${
+                            active
+                              ? `${item.activeBadgeClass} shadow-[inset_0_0.5px_0_rgba(255,255,255,0.28)]`
+                              : "bg-white/[0.08] text-[#98989D]"
                           }`}
-                        />
+                        >
+                          <Icon className="h-3 w-3" />
+                        </span>
                         <span className="truncate">
                           {t.settingsShell.nav[item.id]}
                         </span>
-                        {active && (
-                          <span className="ml-auto h-3 w-1 rounded-full bg-sky-400" />
-                        )}
                       </button>
                     );
                   })}
@@ -519,154 +851,223 @@ export default function SettingsView({
               onClick={() => setLangMenuOpen((o) => !o)}
               aria-haspopup="listbox"
               aria-expanded={langMenuOpen}
-              className="flex w-full items-center justify-between gap-2 rounded-lg border border-white/[0.08] bg-white/[0.03] px-2.5 py-1.5 text-[11px] text-zinc-300 transition hover:bg-white/[0.07] hover:text-white"
+              className="flex w-full items-center justify-between gap-2 rounded-[9px] border border-white/[0.085] bg-white/[0.04] px-2.5 py-1.5 text-[11px] text-[#FAFBFF]/90 transition hover:bg-white/[0.08] hover:text-[#FAFBFF]"
             >
-              <span className="flex items-center gap-1.5 truncate">
-                <Globe className="h-3.5 w-3.5 shrink-0 text-sky-400/90" />
+              <span className="flex items-center gap-2 truncate">
+                <Globe className="h-3.5 w-3.5 shrink-0 text-[#78BDFF]" />
                 <span className="truncate">{currentLangLabel}</span>
               </span>
             </button>
-            {langMenuOpen && (
-              <div
-                role="listbox"
-                aria-label={t.system.languageTitle}
-                className="absolute bottom-full left-0 right-0 z-40 mb-1.5 rounded-xl border border-white/15 bg-[#121622]/95 p-1 shadow-[0_14px_32px_rgba(0,0,0,0.55)] backdrop-blur-xl"
-              >
-                {LANGUAGE_OPTIONS.map((opt) => {
-                  const selected = settings.language === opt.id;
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      role="option"
-                      aria-selected={selected}
-                      onClick={() => {
-                        onUpdateSettings({ language: opt.id });
-                        setLangMenuOpen(false);
-                      }}
-                      className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
-                        selected
-                          ? "bg-sky-500/20 font-medium text-white"
-                          : "text-zinc-300 hover:bg-white/[0.08] hover:text-white"
-                      }`}
-                    >
-                      <span>{opt.label}</span>
-                      {selected && (
-                        <Check className="h-3 w-3 shrink-0 text-sky-400" />
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
+            <AnimatePresence>
+              {langMenuOpen && (
+                <motion.div
+                  role="listbox"
+                  aria-label={t.system.languageTitle}
+                  initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.71, y: 6 }}
+                  animate={{ opacity: 1, scale: 1, y: 0 }}
+                  exit={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.71, y: 5 }}
+                  transition={
+                    reducedMotion
+                      ? { duration: 0.08 }
+                      : {
+                          scale: LIQUID_POPOVER_SPRING,
+                          y: LIQUID_POPOVER_SPRING,
+                          opacity: { duration: 0.13, ease: [0.22, 1, 0.36, 1] },
+                        }
+                  }
+                  style={{ transformOrigin: "bottom center" }}
+                  className="absolute bottom-full left-0 right-0 z-40 mb-1.5 rounded-[12px] border border-white/[0.12] bg-[#242426]/95 p-1 shadow-[0_14px_32px_rgba(0,0,0,0.6)] backdrop-blur-2xl"
+                >
+                  {LANGUAGE_OPTIONS.map((opt) => {
+                    const selected = settings.language === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="option"
+                        aria-selected={selected}
+                        onClick={() => {
+                          onUpdateSettings({ language: opt.id });
+                          setLangMenuOpen(false);
+                        }}
+                        className={`flex w-full items-center justify-between rounded-[8px] px-2.5 py-1.5 text-left text-xs transition ${
+                          selected
+                            ? "bg-[#0A84FF]/22 font-medium text-[#FAFBFF]"
+                            : "text-[#D6D6DE] hover:bg-white/[0.08] hover:text-[#FAFBFF]"
+                        }`}
+                      >
+                        <span>{opt.label}</span>
+                        {selected && (
+                          <Check className="h-3 w-3 shrink-0 text-[#78BDFF]" />
+                        )}
+                      </button>
+                    );
+                  })}
+                </motion.div>
+              )}
+            </AnimatePresence>
           </div>
 
-          <div className="rounded-lg border border-white/[0.08] bg-white/[0.03] px-2.5 py-2 text-[11px] text-zinc-400">
-            <div className="flex items-center justify-between">
-              <span>{t.settingsShell.serviceLabel}</span>
-              <span
-                className={`flex items-center gap-1 ${
-                  isBackendConnected ? "text-emerald-400" : "text-amber-300"
-                }`}
-              >
+          <div className="relative">
+            <AnimatePresence>
+              {devUnlockHint && (
+                <motion.div
+                  key="dev-unlock-hint"
+                  role="status"
+                  aria-live="polite"
+                  initial={
+                    reducedMotion
+                      ? { opacity: 0 }
+                      : { opacity: 0, y: 4, scale: 0.96 }
+                  }
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={
+                    reducedMotion
+                      ? { opacity: 0 }
+                      : { opacity: 0, y: 2, scale: 0.97 }
+                  }
+                  transition={
+                    reducedMotion
+                      ? { duration: 0.08 }
+                      : { duration: 0.16, ease: [0.22, 1, 0.36, 1] }
+                  }
+                  className="pointer-events-none absolute bottom-full left-0 right-0 z-30 mb-1.5 rounded-[10px] border border-[#FF9F0A]/30 bg-[#242426]/95 px-2.5 py-1.5 text-[10px] font-medium leading-snug text-[#FFD60A] shadow-[0_10px_24px_rgba(0,0,0,0.55)] backdrop-blur-xl"
+                >
+                  {devUnlockHint}
+                </motion.div>
+              )}
+            </AnimatePresence>
+            <button
+              type="button"
+              onClick={handleServiceStatusClick}
+              className="w-full cursor-pointer select-none rounded-[9px] border border-white/[0.085] bg-white/[0.04] px-2.5 py-2 text-left text-[11px] text-[#98989D] transition-colors hover:bg-white/[0.07]"
+            >
+              <div className="flex items-center justify-between">
+                <span>{t.settingsShell.serviceLabel}</span>
                 <span
-                  className={`h-1.5 w-1.5 rounded-full ${
-                    isBackendConnected ? "bg-emerald-400" : "bg-amber-300"
+                  className={`flex items-center gap-1.5 ${
+                    isBackendConnected ? "text-[#30D158]" : "text-[#FF9F0A]"
                   }`}
-                />
-                {isBackendConnected
-                  ? t.settingsShell.connected
-                  : t.settingsShell.previewMode}
-              </span>
-            </div>
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      isBackendConnected ? "bg-[#30D158]" : "bg-[#FF9F0A]"
+                    }`}
+                  />
+                  {isBackendConnected
+                    ? t.settingsShell.connected
+                    : t.settingsShell.previewMode}
+                </span>
+              </div>
+            </button>
           </div>
         </div>
       </aside>
 
       {/* Main Content */}
-      <main className="custom-scrollbar flex-1 overflow-y-auto px-6 py-5">
-        <div className="mx-auto max-w-2xl space-y-5">
-          {activeTab === "appearance" && (
-            <AppearanceTab
-              settings={settings}
-              onUpdateSettings={onUpdateSettings}
-            />
-          )}
+      <main
+        ref={mainScrollRef}
+        onScroll={syncMainScrollDissolve}
+        className={`custom-scrollbar flex-1 overflow-y-auto px-6 py-5 ${mainDissolveClass}`}
+      >
+        <AnimatePresence mode="wait" initial={false}>
+          <motion.div
+            key={activeTab}
+            ref={setTabContentEl}
+            initial={reducedMotion ? false : { opacity: 0, y: 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: -4 }}
+            transition={
+              reducedMotion
+                ? { duration: 0.01 }
+                : { duration: 0.14, ease: [0.22, 1, 0.36, 1] }
+            }
+            onAnimationComplete={syncMainScrollDissolve}
+            className="mx-auto max-w-2xl space-y-5"
+          >
+            <Suspense fallback={null}>
+              {activeTab === "appearance" && (
+                <AppearanceTab
+                  settings={settings}
+                  onUpdateSettings={onUpdateSettings}
+                />
+              )}
 
-          {activeTab === "position" && (
-            <PositionTab
-              settings={settings}
-              onUpdateSettings={onUpdateSettings}
-            />
-          )}
+              {activeTab === "position" && (
+                <PositionTab
+                  settings={settings}
+                  onUpdateSettings={onUpdateSettings}
+                />
+              )}
 
-          {activeTab === "mixer" && (
-            <MixerTab
-              settings={settings}
-              masterVolume={masterVolume}
-              sessions={sessions}
-              devices={devices}
-              mixerPresets={mixerPresets}
-              activeMixerPresetId={activeMixerPresetId}
-              refreshingAudio={refreshingAudio}
-              onRefresh={loadAudioData}
-              onMasterVolumeChange={handleMasterVolumeChange}
-              onSessionVolumeChange={handleSessionVolumeChange}
-              onSessionMuteToggle={handleSessionMuteToggle}
-              onSelectDevice={handleSelectDevice}
-              onApplyMixerPreset={handleApplyMixerPreset}
-              onUpdateSettings={onUpdateSettings}
-            />
-          )}
+              {activeTab === "mixer" && (
+                <MixerTab
+                  settings={settings}
+                  masterVolume={masterVolume}
+                  masterMuted={masterMuted}
+                  sessions={sessions}
+                  devices={devices}
+                  mixerPresets={mixerPresets}
+                  activeMixerPresetId={activeMixerPresetId}
+                  refreshingAudio={refreshingAudio}
+                  onRefresh={loadAudioData}
+                  onMasterVolumeChange={handleMasterVolumeChange}
+                  onToggleMasterMute={handleToggleMasterMute}
+                  onSessionVolumeChange={handleSessionVolumeChange}
+                  onSessionMuteToggle={handleSessionMuteToggle}
+                  onSelectDevice={handleSelectDevice}
+                  onApplyMixerPreset={handleApplyMixerPreset}
+                  onUpdateSettings={onUpdateSettings}
+                />
+              )}
 
-          {activeTab === "eq" && (
-            <EqTab
-              settings={settings}
-              isBackendConnected={isBackendConnected}
-              eqApoInstalled={eqApoInstalled}
-              eqPresets={eqPresets}
-              editingBands={editingBands}
-              editingPreamp={editingPreamp}
-              eqStatusMsg={eqStatusMsg}
-              knownApps={knownApps}
-              onReloadEq={loadEqData}
-              onSelectEqPreset={handleSelectEqPreset}
-              onEqBandChange={handleEqBandChange}
-              onEditingPreampChange={setEditingPreamp}
-              onApplyCustomEq={handleApplyCustomEq}
-              onToggleEqEnabled={handleToggleEqEnabled}
-              onAddPerAppEq={handleAddPerAppEq}
-              onUpdatePerAppEq={handleUpdatePerAppEq}
-              onRemovePerAppEq={handleRemovePerAppEq}
-              onStatusMessage={setEqStatusMsg}
-            />
-          )}
+              {activeTab === "eq" && (
+                <EqTab
+                  settings={settings}
+                  isBackendConnected={isBackendConnected}
+                  eqApoInstalled={eqApoInstalled}
+                  eqPresets={eqPresets}
+                  editingBands={editingBands}
+                  editingPreamp={editingPreamp}
+                  eqStatusMsg={eqStatusMsg}
+                  knownApps={knownApps}
+                  onReloadEq={loadEqData}
+                  onSelectEqPreset={handleSelectEqPreset}
+                  onEqBandChange={handleEqBandChange}
+                  onEditingPreampChange={setEditingPreamp}
+                  onApplyCustomEq={handleApplyCustomEq}
+                  onSaveEqPreset={handleSaveEqPreset}
+                  onDeleteEqPreset={handleDeleteEqPreset}
+                  onToggleEqEnabled={handleToggleEqEnabled}
+                  onAddPerAppEq={handleAddPerAppEq}
+                  onUpdatePerAppEq={handleUpdatePerAppEq}
+                  onSavePerAppCustomEq={handleSavePerAppCustomEq}
+                  onRemovePerAppEq={handleRemovePerAppEq}
+                  onStatusMessage={setEqStatusMsg}
+                />
+              )}
 
-          {activeTab === "microhud" && (
-            <MicroHudTab
-              settings={settings}
-              onUpdateSettings={onUpdateSettings}
-            />
-          )}
+              {activeTab === "fun" && (
+                <FunTab
+                  settings={settings}
+                  onToggleWaterdrop={handleToggleWaterdrop}
+                  onUpdateSettings={onUpdateSettings}
+                />
+              )}
 
-          {activeTab === "fun" && (
-            <FunTab
-              settings={settings}
-              onToggleWaterdrop={handleToggleWaterdrop}
-            />
-          )}
-
-          {activeTab === "system" && (
-            <SystemTab
-              settings={settings}
-              appVersion={appVersion}
-              autostartMsg={autostartMsg}
-              onToggleAutoStart={handleToggleAutoStart}
-              onUpdateSettings={onUpdateSettings}
-              onResetSettings={onResetSettings}
-            />
-          )}
-        </div>
+              {activeTab === "system" && (
+                <SystemTab
+                  settings={settings}
+                  appVersion={appVersion}
+                  autostartMsg={autostartMsg}
+                  onToggleAutoStart={handleToggleAutoStart}
+                  onUpdateSettings={onUpdateSettings}
+                  onResetSettings={onResetSettings}
+                />
+              )}
+            </Suspense>
+          </motion.div>
+        </AnimatePresence>
       </main>
     </div>
   );

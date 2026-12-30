@@ -17,9 +17,12 @@ import {
 import {
   INITIAL_SLEEP_TIMER_STATE,
   createSleepTimerStateForPreset,
+  decodeCompactSpectrumFrameInto,
   getNextEqPreset,
   mergeEqPresets,
   reconcileSleepTimerStatus,
+  sanitizePlaybackRate,
+  type MediaTimelineAnchor,
   type SleepTimerPresetKey,
   type SleepTimerUiState,
 } from "../utils/capsuleLogic";
@@ -34,6 +37,9 @@ export const EMPTY_MEDIA: MediaState = {
   isPlaying: false,
   positionSecs: 0,
   durationSecs: 0,
+  playbackRate: 1.0,
+  canSeek: true,
+  timelineUpdatedAtMs: 0,
   thumbnailBase64: null,
   availableSources: [],
 };
@@ -44,11 +50,57 @@ export const EMPTY_SPECTRUM: SpectrumFrame = {
   bassEnergy: 0,
 };
 
+export const EMPTY_TIMELINE_ANCHOR: MediaTimelineAnchor = {
+  positionSecs: 0,
+  durationSecs: 0,
+  isPlaying: false,
+  playbackRate: 1.0,
+  canSeek: true,
+  anchorNowMs: 0,
+};
+
 export type SpectrumListener = (frame: SpectrumFrame) => void;
 
 export interface SpectrumStore {
   getSnapshot: () => SpectrumFrame;
   subscribe: (listener: SpectrumListener) => () => void;
+}
+
+export type TimelineListener = (anchor: MediaTimelineAnchor) => void;
+
+export interface TimelineStore {
+  getSnapshot: () => MediaTimelineAnchor;
+  subscribe: (listener: TimelineListener) => () => void;
+}
+
+function buildTimelineAnchor(
+  positionSecs: number,
+  durationSecs: number,
+  isPlaying: boolean,
+  playbackRate?: number,
+  canSeek?: boolean,
+  timelineUpdatedAtMs?: number,
+): MediaTimelineAnchor {
+  const nowPerf = typeof performance !== "undefined" ? performance.now() : 0;
+  let transitDelayMs = 0;
+  if (
+    typeof timelineUpdatedAtMs === "number" &&
+    Number.isFinite(timelineUpdatedAtMs) &&
+    timelineUpdatedAtMs > 0
+  ) {
+    const delta = Date.now() - timelineUpdatedAtMs;
+    if (delta >= 0 && delta <= 1500) {
+      transitDelayMs = delta;
+    }
+  }
+  return {
+    positionSecs: Number.isFinite(positionSecs) ? Math.max(0, positionSecs) : 0,
+    durationSecs: Number.isFinite(durationSecs) ? Math.max(0, durationSecs) : 0,
+    isPlaying: Boolean(isPlaying),
+    playbackRate: sanitizePlaybackRate(playbackRate),
+    canSeek: canSeek ?? true,
+    anchorNowMs: nowPerf - transitDelayMs,
+  };
 }
 
 function isSameMediaState(a: MediaState, b: MediaState): boolean {
@@ -60,8 +112,9 @@ function isSameMediaState(a: MediaState, b: MediaState): boolean {
     a.sourceAppId !== b.sourceAppId ||
     a.sourceName !== b.sourceName ||
     a.isPlaying !== b.isPlaying ||
-    Math.abs(a.positionSecs - b.positionSecs) > 0.05 ||
     Math.abs(a.durationSecs - b.durationSecs) > 0.05 ||
+    (a.canSeek ?? true) !== (b.canSeek ?? true) ||
+    Math.abs((a.playbackRate ?? 1) - (b.playbackRate ?? 1)) > 0.01 ||
     a.thumbnailBase64 !== b.thumbnailBase64 ||
     a.availableSources.length !== b.availableSources.length
   ) {
@@ -122,7 +175,6 @@ export function useCapsuleBackend({
   const [masterMuted, setMasterMuted] = useState<boolean>(false);
   const masterVolumeRef = useRef<number>(0.8);
   const masterMutedRef = useRef<boolean>(false);
-  const prevMasterVolRef = useRef<number>(0.8);
   const [devices, setDevices] = useState<AudioDeviceItem[]>([]);
   const [mixerPresets, setMixerPresets] = useState<MixerPreset[]>([]);
   const [activeMixerPresetId, setActiveMixerPresetId] = useState<string>("");
@@ -134,7 +186,7 @@ export function useCapsuleBackend({
     initialVisibilityMode !== "edge-autohide",
   );
 
-  // Zero-rerender high-frequency spectrum store (30-60fps IPC frames bypass React state)
+  // Zero-rerender high-frequency spectrum store (24fps compact IPC frames bypass React state)
   const spectrumRef = useRef<SpectrumFrame>(EMPTY_SPECTRUM);
   const spectrumListenersRef = useRef<Set<SpectrumListener>>(new Set());
   const spectrumStore = useMemo<SpectrumStore>(
@@ -144,6 +196,28 @@ export function useCapsuleBackend({
         spectrumListenersRef.current.add(listener);
         return () => {
           spectrumListenersRef.current.delete(listener);
+        };
+      },
+    }),
+    [],
+  );
+
+  // Zero-rerender monotonic timeline store (browser audio extrapolation bypasses CapsuleView re-renders)
+  const timelineRef = useRef<MediaTimelineAnchor>(EMPTY_TIMELINE_ANCHOR);
+  const timelineListenersRef = useRef<Set<TimelineListener>>(new Set());
+  const publishTimeline = useCallback((nextAnchor: MediaTimelineAnchor) => {
+    timelineRef.current = nextAnchor;
+    for (const listener of timelineListenersRef.current) {
+      listener(nextAnchor);
+    }
+  }, []);
+  const timelineStore = useMemo<TimelineStore>(
+    () => ({
+      getSnapshot: () => timelineRef.current,
+      subscribe: (listener: TimelineListener) => {
+        timelineListenersRef.current.add(listener);
+        return () => {
+          timelineListenersRef.current.delete(listener);
         };
       },
     }),
@@ -175,13 +249,22 @@ export function useCapsuleBackend({
   useEffect(() => {
     let alive = true;
 
+    const pushSpectrumFrame = (frame: SpectrumFrame) => {
+      spectrumRef.current = frame;
+      if (typeof document !== "undefined" && document.hidden) return;
+      for (const listener of spectrumListenersRef.current) {
+        listener(frame);
+      }
+    };
+
     const hydrate = async () => {
       try {
-        const [ms, sess, mv, devs, mPresets, ePresets, vis, sleepSt] =
+        const [ms, sess, mv, mm, devs, mPresets, ePresets, vis, sleepSt] =
           await Promise.allSettled([
             invoke<MediaState>("get_media_state"),
             invoke<AudioSessionItem[]>("get_audio_sessions"),
             invoke<number>("get_master_volume"),
+            invoke<boolean>("get_master_mute"),
             invoke<AudioDeviceItem[]>("get_audio_devices"),
             invoke<MixerPreset[]>("get_mixer_presets"),
             invoke<EqPreset[]>("get_eq_presets"),
@@ -192,6 +275,16 @@ export function useCapsuleBackend({
         if (!alive) return;
 
         if (ms.status === "fulfilled" && ms.value) {
+          publishTimeline(
+            buildTimelineAnchor(
+              ms.value.positionSecs,
+              ms.value.durationSecs,
+              ms.value.isPlaying,
+              ms.value.playbackRate,
+              ms.value.canSeek,
+              ms.value.timelineUpdatedAtMs,
+            ),
+          );
           setMedia((prev) => (isSameMediaState(prev, ms.value) ? prev : ms.value));
         }
         if (sess.status === "fulfilled" && Array.isArray(sess.value)) {
@@ -201,10 +294,16 @@ export function useCapsuleBackend({
         }
         if (mv.status === "fulfilled" && typeof mv.value === "number") {
           masterVolumeRef.current = mv.value;
-          masterMutedRef.current = mv.value <= 0.001;
           setMasterVolumeState(mv.value);
-          setMasterMuted(mv.value <= 0.001);
-          if (mv.value > 0.01) prevMasterVolRef.current = mv.value;
+          if (mm.status !== "fulfilled") {
+            const inferredMuted = mv.value <= 0.001;
+            masterMutedRef.current = inferredMuted;
+            setMasterMuted(inferredMuted);
+          }
+        }
+        if (mm.status === "fulfilled" && typeof mm.value === "boolean") {
+          masterMutedRef.current = mm.value;
+          setMasterMuted(mm.value);
         }
         if (devs.status === "fulfilled" && Array.isArray(devs.value)) {
           setDevices(devs.value);
@@ -253,16 +352,47 @@ export function useCapsuleBackend({
 
     bind<MediaState>(IPC_EVENTS.MEDIA_STATE_CHANGED, (next) => {
       if (!next) return;
-      setMedia((prev) => (isSameMediaState(prev, next) ? prev : next));
+      publishTimeline(
+        buildTimelineAnchor(
+          next.positionSecs,
+          next.durationSecs,
+          next.isPlaying,
+          next.playbackRate,
+          next.canSeek,
+          next.timelineUpdatedAtMs,
+        ),
+      );
+      setMedia((prev) => {
+        const resolved: MediaState = next.thumbnailUnchanged
+          ? {
+              ...next,
+              thumbnailBase64: prev.thumbnailBase64,
+              thumbnailUnchanged: false,
+            }
+          : next;
+        return isSameMediaState(prev, resolved) ? prev : resolved;
+      });
     });
 
     bind<MediaTimelineUpdate>(IPC_EVENTS.MEDIA_TIMELINE_CHANGED, (tick) => {
       if (!tick) return;
+      publishTimeline(
+        buildTimelineAnchor(
+          tick.positionSecs,
+          tick.durationSecs,
+          tick.isPlaying,
+          tick.playbackRate,
+          tick.canSeek,
+          tick.timelineUpdatedAtMs,
+        ),
+      );
+      // Only trigger React state update if playback state, duration, seekability, or rate changed
       setMedia((prev) => {
         if (
           prev.isPlaying === tick.isPlaying &&
-          Math.abs(prev.positionSecs - tick.positionSecs) < 0.2 &&
-          Math.abs(prev.durationSecs - tick.durationSecs) < 0.05
+          Math.abs(prev.durationSecs - tick.durationSecs) < 0.05 &&
+          (prev.canSeek ?? true) === (tick.canSeek ?? true) &&
+          Math.abs((prev.playbackRate ?? 1) - (tick.playbackRate ?? 1)) < 0.01
         ) {
           return prev;
         }
@@ -271,16 +401,24 @@ export function useCapsuleBackend({
           isPlaying: tick.isPlaying,
           positionSecs: tick.positionSecs,
           durationSecs: tick.durationSecs,
+          playbackRate: tick.playbackRate ?? prev.playbackRate ?? 1.0,
+          canSeek: tick.canSeek ?? prev.canSeek ?? true,
+          timelineUpdatedAtMs: tick.timelineUpdatedAtMs ?? prev.timelineUpdatedAtMs ?? 0,
         };
       });
     });
 
-    bind<SpectrumFrame>(IPC_EVENTS.SPECTRUM_FRAME, (frame) => {
-      if (!frame) return;
-      spectrumRef.current = frame;
-      if (typeof document !== "undefined" && document.hidden) return;
-      for (const listener of spectrumListenersRef.current) {
-        listener(frame);
+    const liveSpectrumFrame: SpectrumFrame = {
+      bars: new Array<number>(16).fill(0),
+      wave: EMPTY_SPECTRUM.wave,
+      bassEnergy: 0,
+    };
+    const liveWaveScratch = new Array<number>(48).fill(0);
+
+    bind<string>(IPC_EVENTS.SPECTRUM_COMPACT, (encoded) => {
+      if (typeof encoded !== "string") return;
+      if (decodeCompactSpectrumFrameInto(encoded, liveSpectrumFrame, liveWaveScratch)) {
+        pushSpectrumFrame(liveSpectrumFrame);
       }
     });
 
@@ -310,6 +448,10 @@ export function useCapsuleBackend({
       for (const listener of spectrumListenersRef.current) {
         listener(snapshot);
       }
+      const tlSnapshot = timelineRef.current;
+      for (const listener of timelineListenersRef.current) {
+        listener(tlSnapshot);
+      }
     };
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", handleVisibilityChange);
@@ -325,7 +467,7 @@ export function useCapsuleBackend({
         unlisteners.pop()?.();
       }
     };
-  }, [updateSleepBackendActive]);
+  }, [publishTimeline, updateSleepBackendActive]);
 
   // Local 1s fallback countdown when running in non-Tauri browser preview
   useEffect(() => {
@@ -351,23 +493,23 @@ export function useCapsuleBackend({
 
   const setMasterVolume = useCallback((val: number) => {
     const clamped = Math.max(0, Math.min(1, val));
+    const shouldUnmute = masterMutedRef.current && clamped > 0.001;
     masterVolumeRef.current = clamped;
-    masterMutedRef.current = clamped <= 0.001;
     setMasterVolumeState(clamped);
-    setMasterMuted(clamped <= 0.001);
-    if (clamped > 0.01) prevMasterVolRef.current = clamped;
+    if (shouldUnmute) {
+      masterMutedRef.current = false;
+      setMasterMuted(false);
+      invoke("set_master_mute", { muted: false }).catch(() => {});
+    }
     volumeSchedulerRef.current.scheduleMaster(clamped);
   }, []);
 
   const toggleMasterMute = useCallback(() => {
-    if (masterMutedRef.current) {
-      const restore = prevMasterVolRef.current > 0.05 ? prevMasterVolRef.current : 0.65;
-      setMasterVolume(restore);
-    } else {
-      if (masterVolumeRef.current > 0.05) prevMasterVolRef.current = masterVolumeRef.current;
-      setMasterVolume(0);
-    }
-  }, [setMasterVolume]);
+    const nextMuted = !masterMutedRef.current;
+    masterMutedRef.current = nextMuted;
+    setMasterMuted(nextMuted);
+    invoke("set_master_mute", { muted: nextMuted }).catch(() => {});
+  }, []);
 
   const setSessionVolume = useCallback((sessionId: string, volume: number) => {
     const clamped = Math.max(0, Math.min(1, volume));
@@ -398,19 +540,23 @@ export function useCapsuleBackend({
     setActiveMixerPresetId(presetId);
     try {
       await invoke("apply_mixer_preset", { presetId });
-      const [mv, sess] = await Promise.all([
+      const [mv, mm, sess] = await Promise.allSettled([
         invoke<number>("get_master_volume"),
+        invoke<boolean>("get_master_mute"),
         invoke<AudioSessionItem[]>("get_audio_sessions"),
       ]);
-      if (typeof mv === "number") {
-        masterVolumeRef.current = mv;
-        masterMutedRef.current = mv <= 0.001;
-        setMasterVolumeState(mv);
-        setMasterMuted(mv <= 0.001);
-        if (mv > 0.01) prevMasterVolRef.current = mv;
+      if (mv.status === "fulfilled" && typeof mv.value === "number") {
+        masterVolumeRef.current = mv.value;
+        setMasterVolumeState(mv.value);
       }
-      if (Array.isArray(sess)) {
-        setAudioSessions((prev) => (isSameAudioSessions(prev, sess) ? prev : sess));
+      if (mm.status === "fulfilled" && typeof mm.value === "boolean") {
+        masterMutedRef.current = mm.value;
+        setMasterMuted(mm.value);
+      }
+      if (sess.status === "fulfilled" && Array.isArray(sess.value)) {
+        setAudioSessions((prev) =>
+          isSameAudioSessions(prev, sess.value) ? prev : sess.value,
+        );
       }
     } catch {
       // Safe ignore in browser preview
@@ -457,23 +603,38 @@ export function useCapsuleBackend({
     }
   }, [updateSleepBackendActive]);
 
-  const seekMedia = useCallback((secs: number) => {
-    setMedia((prev) => ({ ...prev, positionSecs: secs }));
-    invoke("media_seek", { positionSecs: secs }).catch(() => {});
-  }, []);
+  const seekMedia = useCallback(
+    (secs: number) => {
+      const cur = timelineRef.current;
+      const clamped =
+        cur.durationSecs > 0
+          ? Math.max(0, Math.min(cur.durationSecs, secs))
+          : Math.max(0, secs);
+      publishTimeline({
+        ...cur,
+        positionSecs: clamped,
+        anchorNowMs: typeof performance !== "undefined" ? performance.now() : 0,
+      });
+      invoke("media_seek", { positionSecs: clamped }).catch(() => {});
+    },
+    [publishTimeline],
+  );
 
   const refreshMixerData = useCallback(async () => {
-    const [mv, sess, devs, mPresets] = await Promise.allSettled([
+    const [mv, mm, sess, devs, mPresets] = await Promise.allSettled([
       invoke<number>("get_master_volume"),
+      invoke<boolean>("get_master_mute"),
       invoke<AudioSessionItem[]>("get_audio_sessions"),
       invoke<AudioDeviceItem[]>("get_audio_devices"),
       invoke<MixerPreset[]>("get_mixer_presets"),
     ]);
     if (mv.status === "fulfilled" && typeof mv.value === "number") {
       masterVolumeRef.current = mv.value;
-      masterMutedRef.current = mv.value <= 0.001;
       setMasterVolumeState(mv.value);
-      setMasterMuted(mv.value <= 0.001);
+    }
+    if (mm.status === "fulfilled" && typeof mm.value === "boolean") {
+      masterMutedRef.current = mm.value;
+      setMasterMuted(mm.value);
     }
     if (sess.status === "fulfilled" && Array.isArray(sess.value)) {
       setAudioSessions((prev) =>
@@ -493,6 +654,7 @@ export function useCapsuleBackend({
       media,
       setMedia,
       spectrumStore,
+      timelineStore,
       audioSessions,
       masterVolume,
       masterMuted,
@@ -516,6 +678,7 @@ export function useCapsuleBackend({
     [
       media,
       spectrumStore,
+      timelineStore,
       audioSessions,
       masterVolume,
       masterMuted,

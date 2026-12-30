@@ -47,7 +47,7 @@ export function PositionTab({
   return (
     <>
       <header>
-        <h1 className="text-lg font-semibold tracking-tight text-white">
+        <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[#FAFBFF]">
           {t.position.title}
         </h1>
       </header>
@@ -64,10 +64,10 @@ export function PositionTab({
                 key={pos.id}
                 type="button"
                 onClick={() => onUpdateSettings({ dockPosition: pos.id })}
-                className={`flex items-center justify-center rounded-xl border py-2.5 text-xs font-medium transition-all ${
+                className={`flex items-center justify-center rounded-[12px] border py-2.5 text-xs font-medium transition-all ${
                   selected
-                    ? "border-sky-400/70 bg-sky-400/15 text-white"
-                    : "border-white/10 bg-white/[0.025] text-zinc-300 hover:border-white/20 hover:bg-white/[0.06]"
+                    ? "border-[#0A84FF]/80 bg-[#0A84FF]/[0.14] text-[#FAFBFF] ring-1 ring-[#0A84FF]/30"
+                    : "border-white/[0.08] bg-white/[0.025] text-[#D6D6DE] hover:border-white/[0.15] hover:bg-white/[0.05]"
                 }`}
               >
                 {pos.label}
@@ -81,10 +81,10 @@ export function PositionTab({
                 key={pos.id}
                 type="button"
                 onClick={() => onUpdateSettings({ dockPosition: pos.id })}
-                className={`flex items-center justify-center rounded-xl border py-2.5 text-xs font-medium transition-all ${
+                className={`flex items-center justify-center rounded-[12px] border py-2.5 text-xs font-medium transition-all ${
                   selected
-                    ? "border-sky-400/70 bg-sky-400/15 text-white"
-                    : "border-white/10 bg-white/[0.025] text-zinc-300 hover:border-white/20 hover:bg-white/[0.06]"
+                    ? "border-[#0A84FF]/80 bg-[#0A84FF]/[0.14] text-[#FAFBFF] ring-1 ring-[#0A84FF]/30"
+                    : "border-white/[0.08] bg-white/[0.025] text-[#D6D6DE] hover:border-white/[0.15] hover:bg-white/[0.05]"
                 }`}
               >
                 {pos.label}
@@ -99,10 +99,10 @@ export function PositionTab({
                 key={pos.id}
                 type="button"
                 onClick={() => onUpdateSettings({ dockPosition: pos.id })}
-                className={`flex items-center justify-center rounded-xl border py-2.5 text-xs font-medium transition-all ${
+                className={`flex items-center justify-center rounded-[12px] border py-2.5 text-xs font-medium transition-all ${
                   selected
-                    ? "border-sky-400/70 bg-sky-400/15 text-white"
-                    : "border-white/10 bg-white/[0.025] text-zinc-300 hover:border-white/20 hover:bg-white/[0.06]"
+                    ? "border-[#0A84FF]/80 bg-[#0A84FF]/[0.14] text-[#FAFBFF] ring-1 ring-[#0A84FF]/30"
+                    : "border-white/[0.08] bg-white/[0.025] text-[#D6D6DE] hover:border-white/[0.15] hover:bg-white/[0.05]"
                 }`}
               >
                 {pos.label}
@@ -137,28 +137,28 @@ export function PositionTab({
                 key={opt.id}
                 type="button"
                 onClick={() => onUpdateSettings({ visibilityMode: opt.id })}
-                className={`flex w-full items-start gap-3 rounded-xl border p-3 text-left transition-all ${
+                className={`flex w-full items-start gap-3 rounded-[12px] border p-3 text-left transition-all ${
                   selected
-                    ? "border-sky-400/70 bg-sky-400/12"
-                    : "border-white/10 bg-white/[0.02] hover:border-white/20"
+                    ? "border-[#0A84FF]/80 bg-[#0A84FF]/[0.12] ring-1 ring-[#0A84FF]/30"
+                    : "border-white/[0.08] bg-white/[0.02] hover:border-white/[0.15] hover:bg-white/[0.04]"
                 }`}
               >
                 <span
                   className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
                     selected
-                      ? "border-sky-400 bg-sky-400"
-                      : "border-zinc-500"
+                      ? "border-[#0A84FF] bg-[#0A84FF]"
+                      : "border-[#636366]"
                   }`}
                 >
                   {selected && (
-                    <span className="h-1.5 w-1.5 rounded-full bg-zinc-950" />
+                    <span className="h-1.5 w-1.5 rounded-full bg-white" />
                   )}
                 </span>
                 <div>
-                  <div className="text-xs font-medium text-white">
+                  <div className="text-xs font-medium text-[#FAFBFF]">
                     {opt.title}
                   </div>
-                  <div className="mt-0.5 text-[11px] text-zinc-400">
+                  <div className="mt-0.5 text-[11px] text-[#98989D]">
                     {opt.desc}
                   </div>
                 </div>
@@ -167,7 +167,7 @@ export function PositionTab({
           })}
         </div>
 
-        <div className="mt-3 divide-y divide-white/[0.06] border-t border-white/[0.06] pt-2">
+        <div className="mt-3 divide-y divide-white/[0.07] border-t border-white/[0.07] pt-2">
           <SettingRow
             title={t.position.popOnTrackTitle}
             description={t.position.popOnTrackDesc}
@@ -192,12 +192,12 @@ export function PositionTab({
       </SettingsCard>
 
       <SettingsCard>
-        <div className="divide-y divide-white/[0.06]">
+        <div className="divide-y divide-white/[0.07]">
           <SettingRow
             title={t.position.clickThroughTitle}
             description={t.position.clickThroughDesc}
           >
-            <div className="flex rounded-lg border border-white/10 bg-black/30 p-0.5">
+            <div className="flex rounded-[9px] border border-white/[0.08] bg-black/35 p-0.5">
               {clickThroughKeys.map((k) => {
                 const selected = settings.clickThroughKey === k.id;
                 return (
@@ -205,10 +205,10 @@ export function PositionTab({
                     key={k.id}
                     type="button"
                     onClick={() => onUpdateSettings({ clickThroughKey: k.id })}
-                    className={`rounded-md px-2.5 py-1 text-xs font-medium transition-all ${
+                    className={`rounded-[7px] px-2.5 py-1 text-xs font-medium transition-all ${
                       selected
-                        ? "bg-sky-500/85 text-white shadow-sm"
-                        : "text-zinc-400 hover:text-zinc-200"
+                        ? "bg-white/[0.18] text-[#FAFBFF] shadow-[inset_0_0.5px_0_rgba(255,255,255,0.35),0_1px_4px_rgba(0,0,0,0.35)]"
+                        : "text-[#98989D] hover:text-[#FAFBFF]"
                     }`}
                   >
                     {k.label}
@@ -229,33 +229,33 @@ export function PositionTab({
           </SettingRow>
         </div>
 
-        <div className="mt-3 rounded-xl border border-white/[0.08] bg-black/25 p-3">
-          <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-zinc-200">
-            <Keyboard className="h-3.5 w-3.5 text-sky-400" />
+        <div className="mt-3 rounded-[10px] border border-white/[0.07] bg-black/25 p-3">
+          <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-[#FAFBFF]">
+            <Keyboard className="h-3.5 w-3.5 text-[#78BDFF]" />
             {t.position.shortcutsTitle}
           </div>
-          <ul className="space-y-1.5 text-[11px] text-zinc-400">
+          <ul className="space-y-1.5 text-[11px] text-[#98989D]">
             <li className="flex items-center justify-between gap-2">
               <span>{t.position.shortcuts.clickThrough}</span>
-              <kbd className="rounded border border-white/15 bg-white/[0.08] px-1.5 py-0.5 font-mono text-[10px] text-zinc-200">
+              <kbd className="rounded border border-white/[0.12] bg-white/[0.08] px-1.5 py-0.5 font-mono text-[10px] text-[#FAFBFF]">
                 {clickThroughLabel}
               </kbd>
             </li>
             <li className="flex items-center justify-between gap-2">
               <span>{t.position.shortcuts.volume}</span>
-              <span className="text-zinc-300">
+              <span className="text-[#D6D6DE]">
                 {t.position.shortcuts.volumeHint}
               </span>
             </li>
             <li className="flex items-center justify-between gap-2">
               <span>{t.position.shortcuts.settings}</span>
-              <span className="text-zinc-300">
+              <span className="text-[#D6D6DE]">
                 {t.position.shortcuts.settingsHint}
               </span>
             </li>
             <li className="flex items-center justify-between gap-2">
               <span>{t.position.shortcuts.source}</span>
-              <span className="text-zinc-300">
+              <span className="text-[#D6D6DE]">
                 {t.position.shortcuts.sourceHint}
               </span>
             </li>

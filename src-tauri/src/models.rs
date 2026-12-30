@@ -9,7 +9,15 @@ pub struct MediaSourceInfo {
     pub is_active: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+fn default_playback_rate() -> f64 {
+    1.0
+}
+
+fn default_can_seek() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaState {
     pub title: String,
@@ -20,16 +28,64 @@ pub struct MediaState {
     pub is_playing: bool,
     pub position_secs: f64,
     pub duration_secs: f64,
+    #[serde(default = "default_playback_rate")]
+    pub playback_rate: f64,
+    #[serde(default = "default_can_seek")]
+    pub can_seek: bool,
+    #[serde(default)]
+    pub timeline_updated_at_ms: i64,
     pub thumbnail_base64: Option<String>,
+    #[serde(default)]
+    pub thumbnail_unchanged: bool,
     pub available_sources: Vec<MediaSourceInfo>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+impl Default for MediaState {
+    fn default() -> Self {
+        Self {
+            title: String::new(),
+            artist: String::new(),
+            album: String::new(),
+            source_app_id: String::new(),
+            source_name: String::new(),
+            is_playing: false,
+            position_secs: 0.0,
+            duration_secs: 0.0,
+            playback_rate: 1.0,
+            can_seek: true,
+            timeline_updated_at_ms: 0,
+            thumbnail_base64: None,
+            thumbnail_unchanged: false,
+            available_sources: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaTimelineUpdate {
     pub is_playing: bool,
     pub position_secs: f64,
     pub duration_secs: f64,
+    #[serde(default = "default_playback_rate")]
+    pub playback_rate: f64,
+    #[serde(default = "default_can_seek")]
+    pub can_seek: bool,
+    #[serde(default)]
+    pub timeline_updated_at_ms: i64,
+}
+
+impl Default for MediaTimelineUpdate {
+    fn default() -> Self {
+        Self {
+            is_playing: false,
+            position_secs: 0.0,
+            duration_secs: 0.0,
+            playback_rate: 1.0,
+            can_seek: true,
+            timeline_updated_at_ms: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -102,14 +158,28 @@ impl Default for ThemeMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum DisplayMode {
     Compact,
     Expanded,
-    Strip,
-    Pulse,
     Waterdrop,
+}
+
+impl<'de> Deserialize<'de> for DisplayMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        match raw.as_str() {
+            "compact" => Ok(Self::Compact),
+            "expanded" => Ok(Self::Expanded),
+            "waterdrop" => Ok(Self::Waterdrop),
+            // Legacy "strip" and "pulse" modes cleanly migrate to Compact
+            _ => Ok(Self::Compact),
+        }
+    }
 }
 
 impl Default for DisplayMode {
@@ -234,6 +304,20 @@ fn default_true() -> bool {
 pub const CURRENT_SETTINGS_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemMetricsSample {
+    pub cpu_pct: u8,
+    pub gpu_pct: u8,
+    pub ram_pct: u8,
+    pub ram_used_gb: f32,
+    pub ram_total_gb: f32,
+    pub cpu_temp_c: Option<u8>,
+    pub gpu_temp_c: Option<u8>,
+    #[serde(default)]
+    pub gpu_available: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
     #[serde(default)]
@@ -244,6 +328,8 @@ pub struct AppSettings {
     pub display_mode: DisplayMode,
     #[serde(default)]
     pub backdrop_refresh_rate: BackdropRefreshRate,
+    #[serde(default)]
+    pub allow_screen_capture: bool,
     pub dock_position: DockPosition,
     pub visibility_mode: VisibilityMode,
     pub pop_on_track_change: bool,
@@ -261,6 +347,16 @@ pub struct AppSettings {
     pub eq_active_preset_id: String,
     pub eq_per_app_presets: HashMap<String, String>,
     pub fun_zero_ui_waterdrop: bool,
+    #[serde(default)]
+    pub fun_drop_shelf_enabled: bool,
+    #[serde(default)]
+    pub fun_hardware_monitor_enabled: bool,
+    #[serde(default)]
+    pub fun_weekly_recap_enabled: bool,
+    #[serde(default)]
+    pub fun_mini_rpg_enabled: bool,
+    #[serde(default)]
+    pub dev_mode_unlocked: bool,
     pub auto_start: bool,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
@@ -274,6 +370,7 @@ impl Default for AppSettings {
             theme: ThemeMode::default(),
             display_mode: DisplayMode::default(),
             backdrop_refresh_rate: BackdropRefreshRate::default(),
+            allow_screen_capture: false,
             dock_position: DockPosition::default(),
             visibility_mode: VisibilityMode::default(),
             pop_on_track_change: true,
@@ -290,6 +387,11 @@ impl Default for AppSettings {
             eq_active_preset_id: "flat".to_string(),
             eq_per_app_presets: HashMap::new(),
             fun_zero_ui_waterdrop: false,
+            fun_drop_shelf_enabled: false,
+            fun_hardware_monitor_enabled: false,
+            fun_weekly_recap_enabled: false,
+            fun_mini_rpg_enabled: false,
+            dev_mode_unlocked: false,
             auto_start: false,
             auto_check_updates: true,
         }

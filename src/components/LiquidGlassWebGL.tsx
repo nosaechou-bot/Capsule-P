@@ -6,6 +6,16 @@ import {
   computeBackdropPollSchedule,
   stepOpticalLumaState,
 } from "../utils/capsuleLogic";
+import {
+  AdaptiveQualityController,
+  CONTACT_PRESS_HZ,
+  CONTACT_RELEASE_HZ,
+  evalContactSpring,
+  FIRST_FRAME_PRE_STEP_SEC,
+  stepAnalyticalSpring,
+  type SpringState,
+} from "../utils/appleSpring";
+import { prefersReducedMotionNow } from "../utils/runtimeEnv";
 
 // Binary IPC protocol flags (must match src-tauri/src/backdrop_capture.rs)
 const FLAGS_FULL_FRAME = 0;
@@ -32,6 +42,11 @@ export interface ViscousShaderParams {
   stretch: number;
   /** Siri / Apple Intelligence prismatic rim luminescence [0..1] */
   siriGlow: number;
+}
+
+export interface ContactLightHandle {
+  press: (normX: number, normY: number) => void;
+  release: () => void;
 }
 
 interface BackdropSnapshot {
@@ -66,10 +81,8 @@ class BackdropStream {
   private lastChangeAt = 0;
   private refreshMode: BackdropRefreshRate = "60hz";
   private displayMaxHz = 60;
-  private lastFrameHash = 0;
-  private lastFrameW = 0;
-  private lastFrameH = 0;
   private visibilityBound = false;
+  private resizeBound = false;
 
   private snap: BackdropSnapshot = {
     width: 0,
@@ -95,6 +108,12 @@ class BackdropStream {
       this.lastChangeAt = this.nowMs();
       this.pollNow();
     }
+  };
+
+  private handleWindowResize = () => {
+    if (this.subscribers.size === 0) return;
+    this.setMotionBoost(320);
+    this.pollNow();
   };
 
   public setRefreshConfig(mode: BackdropRefreshRate, displayMaxHz?: number) {
@@ -138,11 +157,19 @@ class BackdropStream {
     return this.snap;
   }
 
+  public getDisplayMaxHz(): number {
+    return this.displayMaxHz;
+  }
+
   public subscribe(fn: BackdropSubscriber): () => void {
     this.subscribers.add(fn);
     if (!this.visibilityBound && typeof document !== "undefined") {
       document.addEventListener("visibilitychange", this.handleVisibilityChange);
       this.visibilityBound = true;
+    }
+    if (!this.resizeBound && typeof window !== "undefined") {
+      window.addEventListener("resize", this.handleWindowResize);
+      this.resizeBound = true;
     }
 
     if (this.snap.hasLiveBackdrop) {
@@ -160,6 +187,14 @@ class BackdropStream {
       if (this.subscribers.size === 0) {
         this.pendingImmediatePoll = false;
         this.stopTimer();
+        if (this.resizeBound && typeof window !== "undefined") {
+          window.removeEventListener("resize", this.handleWindowResize);
+          this.resizeBound = false;
+        }
+        if (this.visibilityBound && typeof document !== "undefined") {
+          document.removeEventListener("visibilitychange", this.handleVisibilityChange);
+          this.visibilityBound = false;
+        }
       }
     };
   }
@@ -298,30 +333,11 @@ class BackdropStream {
         const expectedBytes = width * height * 4;
         if (byteLength < 16 + expectedBytes) return;
 
+        // Rust already computes a full strided hash and returns FLAGS_UNCHANGED for identical frames,
+        // so any FLAGS_FULL_FRAME payload arriving here is guaranteed fresh (skip redundant JS FNV-1a loop).
         const pixels = new Uint8Array(buf, byteOffset + 16, expectedBytes);
-        // Fast sampled FNV-1a fingerprint so identical full frames skip texImage2D & redraw
-        let hash = 2166136261;
-        const stride = Math.max(4, ((expectedBytes / 128) | 0) & ~3);
-        for (let i = 0; i < expectedBytes; i += stride) {
-          hash ^= pixels[i];
-          hash = Math.imul(hash, 16777619);
-        }
         const isFirst = !this.snap.hasLiveBackdrop;
-        if (
-          !isFirst &&
-          width === this.lastFrameW &&
-          height === this.lastFrameH &&
-          hash === this.lastFrameHash
-        ) {
-          if (this.updateLumaAndInk(avgLuma, false)) {
-            this.notifyAll();
-          }
-          return;
-        }
 
-        this.lastFrameW = width;
-        this.lastFrameH = height;
-        this.lastFrameHash = hash;
         this.lastChangeAt = this.nowMs();
         this.snap.width = width;
         this.snap.height = height;
@@ -349,6 +365,29 @@ export function configureBackdropRefreshRate(
   displayMaxHz?: number,
 ): void {
   backdropStream.setRefreshConfig(mode, displayMaxHz);
+}
+
+/**
+ * Trigger an immediate desktop backdrop re-capture (e.g. right after `resize_capsule`
+ * completes so the WebGL texture matches the new window height without waiting for a poll tick).
+ */
+export function pollBackdropNow(): void {
+  backdropStream.setMotionBoost(320);
+  backdropStream.pollNow();
+}
+
+/**
+ * Synchronous read of the current desktop backdrop optical state so newly mounted
+ * LiquidGlassSurface instances (e.g., floating Drop Shelf chips) start immediately
+ * in live WebGL mode without a 1-frame DOM fallback flash.
+ */
+export function getBackdropOpticalSnapshot(): OpticalBackdropState {
+  const snap = backdropStream.getSnapshot();
+  return {
+    inkMode: snap.inkMode,
+    avgLuma: snap.avgLuma,
+    hasLiveBackdrop: snap.hasLiveBackdrop,
+  };
 }
 
 const VERTEX_SHADER_SRC = `#version 300 es
@@ -385,6 +424,17 @@ uniform vec3 u_tintColor;
 uniform float u_tintStrength;
 uniform float u_bassPulse;
 
+// SKILL.md §2 & §3.3 Material Tier & Display-Space Grading Uniforms
+uniform float u_clearAmount;
+uniform float u_isCompact;
+uniform float u_veilLight;
+uniform float u_veilDark;
+
+// SKILL.md §3.6 Contact Illumination Uniforms
+uniform vec2 u_contactPos;
+uniform float u_contactPressure;
+uniform float u_contactDissipation;
+
 // iPadOS Siri AI Viscous Screen-Edge Capillary Detachment Uniforms
 uniform float u_edgeSide;
 uniform float u_bezelLineY;
@@ -393,11 +443,42 @@ uniform float u_stretch;
 uniform float u_siriGlow;
 uniform float u_time;
 
+// SKILL.md §3.5 & §7 Exterior Soft Shadow & Adaptive Quality Tier (2=Full, 1=Balanced, 0=Frosted)
+uniform float u_enableShadow;
+uniform float u_qualityTier;
+
 out vec4 outColor;
 
 float sdRoundedBox(vec2 p, vec2 halfSize, float r) {
   vec2 q = abs(p) - (halfSize - vec2(r));
   return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+
+// SKILL.md §3.1 Continuous-Curvature Squircle SDF:
+// Smoothly transitions from circular pill end-caps (compact) to C2-continuous
+// superellipse corners (expanded rectangular-rounded surfaces) with zero highlight kink.
+float sdSquircleBox(vec2 p, vec2 halfSize, float r) {
+  float halfShort = min(halfSize.x, halfSize.y);
+  vec2 q = abs(p) - (halfSize - vec2(r));
+  float dCirc = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+  float rectMix = 1.0 - smoothstep(halfShort * 0.78, halfShort * 0.96, r);
+  if (rectMix <= 0.001 || q.x <= 0.0 || q.y <= 0.0 || r <= 1.0) {
+    return dCirc;
+  }
+  vec2 u = q / max(r, 0.0001);
+  vec2 uSafe = max(u, vec2(1e-4));
+  const float P = 2.65;
+  float lp = pow(pow(uSafe.x, P) + pow(uSafe.y, P), 1.0 / P);
+  float dSq = (lp - 1.0) * r;
+  return mix(dCirc, dSq, rectMix * 0.72);
+}
+
+// Capsule body SDF with hanging-droplet viscous taper + continuous-curvature squircle
+float sdCapsuleBody(vec2 p, vec2 halfSize, float r) {
+  float pullAxis = clamp((p.y / max(halfSize.y, 1.0)) * (-u_edgeSide), -1.4, 1.4);
+  float dropTaper = clamp(1.0 + u_stretch * (0.095 * pullAxis), 0.78, 1.24);
+  vec2 pCap = vec2(p.x / dropTaper, p.y);
+  return sdSquircleBox(pCap, halfSize, r) * min(dropTaper, 1.0);
 }
 
 vec2 gradRoundedBox(vec2 p, vec2 halfSize, float r) {
@@ -417,11 +498,7 @@ float sminQuad(float a, float b, float k) {
 
 // Composite Signed Distance Field: Floating Capsule + Viscous Capillary Catenoid Bezel Tether
 float sdScene(vec2 p, vec2 halfSize, float r) {
-  // Subtle hanging-droplet taper while pulled against viscous adhesion
-  float pullAxis = clamp((p.y / max(halfSize.y, 1.0)) * (-u_edgeSide), -1.4, 1.4);
-  float dropTaper = clamp(1.0 + u_stretch * (0.095 * pullAxis), 0.78, 1.24);
-  vec2 pCap = vec2(p.x / dropTaper, p.y);
-  float dCap = sdRoundedBox(pCap, halfSize, r) * min(dropTaper, 1.0);
+  float dCap = sdCapsuleBody(p, halfSize, r);
 
   if (abs(u_edgeSide) < 0.5 || u_adhesion <= 0.002) {
     return dCap;
@@ -457,7 +534,7 @@ float sdScene(vec2 p, vec2 halfSize, float r) {
     float du = (u - 0.48) * 2.38;
     float catenoid = (0.5 * (exp(du) + exp(-du))) / 1.72;
 
-    float waistHalfW = halfSize.x * 0.43 * pow(pinchNorm, 1.12);
+    float waistHalfW = halfSize.x * 0.43 * pow(max(pinchNorm, 1e-4), 1.12);
     float localHalfW = max(1.4, waistHalfW * (0.56 + 0.84 * catenoid));
 
     float midSpan = 0.5 * (spanStart + spanEnd);
@@ -474,10 +551,12 @@ float sdScene(vec2 p, vec2 halfSize, float r) {
 }
 
 vec2 gradScene(vec2 p, vec2 halfSize, float r) {
-  if (abs(u_edgeSide) < 0.5 || u_adhesion <= 0.002) {
+  float halfShort = min(halfSize.x, halfSize.y);
+  bool isCircularPill = r >= halfShort * 0.96;
+  if (isCircularPill && abs(u_stretch) <= 0.002 && (abs(u_edgeSide) < 0.5 || u_adhesion <= 0.002)) {
     return gradRoundedBox(p, halfSize, r);
   }
-  const float eps = 0.85;
+  const float eps = 0.75;
   float dx = sdScene(p + vec2(eps, 0.0), halfSize, r) - sdScene(p - vec2(eps, 0.0), halfSize, r);
   float dy = sdScene(p + vec2(0.0, eps), halfSize, r) - sdScene(p - vec2(0.0, eps), halfSize, r);
   float len = length(vec2(dx, dy));
@@ -485,25 +564,71 @@ vec2 gradScene(vec2 p, vec2 halfSize, float r) {
 }
 
 vec3 sampleBackdrop(vec2 uv, float lod) {
-  vec3 c = textureLod(u_backdrop, uv, lod).rgb;
-  return (u_isBgra > 0.5) ? c.bgr : c;
+  vec3 raw = textureLod(u_backdrop, uv, lod).rgb;
+  vec3 c = (u_isBgra > 0.5) ? raw.bgr : raw;
+  // GPU-side continuous Reinhard highlight roll-off (knee = 205/255 = 0.80392157)
+  // Matches legacy CPU LUT while eliminating per-frame 600KB+ CPU pixel loops.
+  const float KNEE = 0.80392157;
+  vec3 d = max(c - KNEE, 0.0);
+  return min(c, KNEE) + d / (1.0 + d * 3.0);
 }
 
-// 5-tap hardware-mipmapped optical diffusion with prismatic center dispersion (7 textureLod vs 21)
-vec3 sampleFrostedChromatic(vec2 uvR, vec2 uvG, vec2 uvB, vec2 texelSize, float lod) {
-  vec2 minUv = vec2(0.002);
-  vec2 maxUv = vec2(0.998);
+// SKILL.md §3.2 Circular-Sag Edge Refraction Profile (zero catastrophic cancellation)
+float rolloff(float dist, float bevel) {
+  float v = 1.0 - clamp(dist / max(0.0001, bevel), 0.0, 1.0);
+  return (v * v) / (1.0 + sqrt(max(0.0, 1.0 - v * v)));
+}
+
+// SKILL.md §3.4 Directional Specular Edge Gloss (direct < 1pt + diffuse < 8pt)
+float edgeGloss(float depthPt, float vertical, float pixelPt) {
+  if (depthPt >= 8.0) return 0.0;
+  float fall = clamp(0.5 + (1.0 - depthPt) / max(pixelPt, 0.001), 0.0, 1.0);
+  float direct = (depthPt < 1.0) ? (fall * (1.0 - 0.75 * max(0.0, depthPt))) : 0.0;
+  float key = direct * clamp((vertical - 0.173648) / 0.826352, 0.0, 1.0);
+  float diffuse = clamp((vertical - 0.615661) / 0.384339, 0.0, 1.0)
+                * clamp(1.0 - depthPt * 0.125, 0.0, 1.0);
+  return min(1.0, key + diffuse / (1.0 + 11.333333 * (1.0 - diffuse)));
+}
+
+// 5-tap hardware-mipmapped optical diffusion with prismatic center dispersion.
+// Fast-paths flat capsule interior (hasDispersion == false) from 7 -> 5 textureLod fetches
+// and skips frost taps when lod <= 0.05.
+vec3 sampleFrostedChromatic(
+  vec2 uvR,
+  vec2 uvG,
+  vec2 uvB,
+  vec2 texelSize,
+  float lod,
+  vec2 clipMin,
+  vec2 clipMax,
+  bool hasDispersion
+) {
+  vec2 clampedG = clamp(uvG, clipMin, clipMax);
+  // SKILL.md §7 Frosted fallback tier: single hardware-mipmapped fetch
+  if (u_qualityTier < 0.5) {
+    return sampleBackdrop(clampedG, max(lod, 0.45));
+  }
+
+  vec3 center;
+  if (hasDispersion && u_qualityTier >= 1.5) {
+    float r = sampleBackdrop(clamp(uvR, clipMin, clipMax), lod).r;
+    float g = sampleBackdrop(clampedG, lod).g;
+    float b = sampleBackdrop(clamp(uvB, clipMin, clipMax), lod).b;
+    center = vec3(r, g, b);
+  } else {
+    center = sampleBackdrop(clampedG, lod);
+  }
+
+  if (lod <= 0.05) {
+    return center;
+  }
+
   vec2 s = texelSize * exp2(lod) * 0.62;
-
-  float r = sampleBackdrop(clamp(uvR, minUv, maxUv), lod).r * 0.36;
-  float g = sampleBackdrop(clamp(uvG, minUv, maxUv), lod).g * 0.36;
-  float b = sampleBackdrop(clamp(uvB, minUv, maxUv), lod).b * 0.36;
-
-  vec3 c0 = sampleBackdrop(clamp(uvG + vec2( s.x,  s.y), minUv, maxUv), lod);
-  vec3 c1 = sampleBackdrop(clamp(uvG + vec2(-s.x,  s.y), minUv, maxUv), lod);
-  vec3 c2 = sampleBackdrop(clamp(uvG + vec2( s.x, -s.y), minUv, maxUv), lod);
-  vec3 c3 = sampleBackdrop(clamp(uvG + vec2(-s.x, -s.y), minUv, maxUv), lod);
-  return vec3(r, g, b) + (c0 + c1 + c2 + c3) * 0.16;
+  vec3 c0 = sampleBackdrop(clamp(uvG + vec2( s.x,  s.y), clipMin, clipMax), lod);
+  vec3 c1 = sampleBackdrop(clamp(uvG + vec2(-s.x,  s.y), clipMin, clipMax), lod);
+  vec3 c2 = sampleBackdrop(clamp(uvG + vec2( s.x, -s.y), clipMin, clipMax), lod);
+  vec3 c3 = sampleBackdrop(clamp(uvG + vec2(-s.x, -s.y), clipMin, clipMax), lod);
+  return center * 0.36 + (c0 + c1 + c2 + c3) * 0.16;
 }
 
 // Apple Intelligence / Siri flowing multi-chromatic spectrum
@@ -534,123 +659,144 @@ void main() {
   float sd = sdScene(p, halfSize, r);
   float aa = max(0.75 / u_dpr, 0.45);
   float alpha = 1.0 - smoothstep(-aa, aa, sd);
-  if (alpha <= 0.001) discard;
+
+  // SKILL.md §3.5 Exterior erfc-tail soft shadow strictly outside the glass silhouette
+  float lightEnvShadow = clamp(u_lightEnv, 0.0, 1.0);
+  float shadowAlpha = 0.0;
+  if (u_enableShadow > 0.5 && alpha < 0.999) {
+    float sdShad = sdScene(p - vec2(0.0, 5.0), halfSize, r);
+    if (sdShad < 22.0) {
+      float x = max(sdShad + 2.5, 0.0) / 8.2;
+      float erfcTail = exp(-x * x * 1.15) / (1.0 + 0.48 * x);
+      float maxOp = mix(0.28, 0.13, lightEnvShadow);
+      shadowAlpha = erfcTail * maxOp * (1.0 - alpha);
+    }
+  }
+  if (alpha <= 0.001 && shadowAlpha <= 0.001) discard;
+  if (alpha <= 0.001) {
+    vec3 shadowCol = mix(vec3(0.0, 0.0, 0.0), vec3(0.06, 0.09, 0.16), lightEnvShadow);
+    outColor = vec4(shadowCol * shadowAlpha, shadowAlpha);
+    return;
+  }
 
   // Capsule-normalized local UV (0..1 inside the capsule body; extends outside in meniscus neck)
   vec2 capUv = (p + halfSize) / max(u_size, vec2(1.0));
 
   float depth = max(-sd, 0.0);
-  float bw = min(u_bezelWidth, min(halfSize.x, halfSize.y) * 0.92);
-
-  // SKILL.md §6.3: Enhanced Snell's Law + Smooth Convex Lens Bezel Profile
+  float halfShort = min(halfSize.x, halfSize.y);
+  // u_bezelWidth is already smoothly spring-morphed against the physical halfShort target in JS;
+  // keep only a generous physical safety ceiling here so rapid collapses never clip or kink.
+  float bw = min(u_bezelWidth, max(halfShort * 0.96, 1.0));
   float t = clamp(1.0 - depth / max(bw, 1.0), 0.0, 1.0);
-  float domeCurve = pow(t, 1.28);
-  float theta = asin(min(0.982, domeCurve));
 
+  // SKILL.md §3.6 Contact Illumination compact Gaussian disk (strictly confined to this pane)
+  float contactWeight = 0.0;
+  if (u_contactPressure > 0.001) {
+    vec2 contactLocal = (u_contactPos - 0.5) * u_size;
+    vec2 cDelta = p - contactLocal;
+    float reach = min(1.5 * halfShort, 80.0) * (1.0 + 3.0 * u_contactDissipation);
+    float d2 = dot(cDelta, cDelta) / max(reach * reach, 1.0);
+    contactWeight = exp2(-0.564 * d2) * (1.0 - smoothstep(3.5, 5.0, d2)) * u_contactPressure;
+  }
+
+  // SKILL.md §3.2 Circular-Sag Edge Refraction (inward along outward normal) + RGB Dispersion
   vec2 n2 = gradScene(p, halfSize, r);
-  float sinT = sin(theta);
-  float cosT = cos(theta);
-  vec3 N = normalize(vec3(n2 * sinT, cosT));
-
-  // SKILL.md §6.4: Thick-Glass 3D Snell's Law Refraction + 1.12x / 1.00x / 0.88x Prismatic RGB Dispersion
-  vec3 I = vec3(0.0, 0.0, -1.0);
-  vec3 TR = refract(I, N, 1.0 / 1.468);
-  vec3 TG = refract(I, N, 1.0 / 1.520);
-  vec3 TB = refract(I, N, 1.0 / 1.582);
-
-  float domeBoost = 1.0 + 0.36 * pow(t, 1.35);
-  float slabZ = (u_refractStrength + u_bassPulse * 3.5) * (0.44 + 0.56 * cosT) * domeBoost;
+  float sag = rolloff(depth, bw);
+  float peak = (u_refractStrength + u_bassPulse * 3.5) * (1.0 + contactWeight * 0.17);
   vec2 invWin = 1.0 / max(u_winSize, vec2(1.0));
   vec2 baseWinUv = u_winUvRect.xy + canvasUv * u_winUvRect.zw;
 
-  vec2 dispG = (TG.xy / max(abs(TG.z), 0.16)) * slabZ * invWin;
-  vec2 dispR = (TR.xy / max(abs(TR.z), 0.16)) * (slabZ * 0.88) * invWin;
-  vec2 dispB = (TB.xy / max(abs(TB.z), 0.16)) * (slabZ * 1.12) * invWin;
+  vec2 inwardG = n2 * (peak * sag) * invWin;
+  vec2 uvR = baseWinUv - inwardG * 0.88;
+  vec2 uvG = baseWinUv - inwardG;
+  vec2 uvB = baseWinUv - inwardG * 1.12;
 
-  vec2 uvR = baseWinUv + dispR;
-  vec2 uvG = baseWinUv + dispG;
-  vec2 uvB = baseWinUv + dispB;
-
-  // Higher central optical diffusion for crisp text legibility, clarifying to razor-sharp 0.14 LOD in curved bezel
-  float centerLod = clamp(log2(max(u_frostRadius, 1.0)) * 0.92 + 0.55, 0.45, 2.55);
-  float lod = mix(centerLod, 0.14, smoothstep(0.28, 0.90, t));
+  // Clip-safe UV bounds inset by 0.5 texel
   vec2 texelSize = 1.0 / max(vec2(textureSize(u_backdrop, 0)), vec2(1.0));
-  vec3 glass = sampleFrostedChromatic(uvR, uvG, uvB, texelSize, lod);
+  vec2 clipMin = max(u_winUvRect.xy + 0.5 * texelSize, vec2(0.002));
+  vec2 clipMax = min(u_winUvRect.xy + u_winUvRect.zw - 0.5 * texelSize, vec2(0.998));
+  clipMax = max(clipMin, clipMax);
 
-  // SKILL.md §2: High Chroma Saturation Gain (+32% optical vibrancy) + slight brightness lift
-  float pixLuma = dot(glass, vec3(0.2126, 0.7152, 0.0722));
-  glass = clamp(mix(vec3(pixLuma), glass, 1.32) * 1.02, 0.0, 1.0);
+  // Material-tier pre-blur LOD clarifying toward the curved optical rim
+  float rawLod = (u_frostRadius <= 1.0)
+    ? 0.0
+    : clamp(log2(u_frostRadius) * 0.68 + 0.25, 0.0, 2.55);
+  float lod = mix(rawLod, 0.12, smoothstep(0.28, 0.90, t) * (1.0 - 0.4 * u_clearAmount));
+  vec3 sampled = sampleFrostedChromatic(uvR, uvG, uvB, texelSize, lod, clipMin, clipMax, sag > 0.001);
 
-  // Adaptive frosted-glass body opacity synchronized directly with inkMode (zero white-on-white dead zone)
+  // SKILL.md §3.3 Display-Space Luminance & Chroma Grading
+  float Y = dot(sampled, vec3(0.2126, 0.7152, 0.0722));
+  vec3 chroma = sampled - vec3(Y);
   float lightEnv = clamp(u_lightEnv, 0.0, 1.0);
-  vec3 darkBody = mix(glass, vec3(0.06, 0.07, 0.11), mix(0.46, 0.16, t));
-  vec3 lightBody = mix(glass, vec3(0.95, 0.97, 1.0), mix(0.36, 0.12, t));
-  glass = mix(darkBody, lightBody, lightEnv);
+  float dark = 1.0 - lightEnv;
 
-  // Dynamic/ambient tint absorption
+  float reduction = Y * mix(0.65, 0.40, u_isCompact);
+  float gain = 1.0 - reduction;
+  float slope = mix(mix(0.504, gain, dark), 0.955, u_clearAmount);
+  float blackLift = 0.125 + 0.395 * (1.0 - dark) * (1.0 - u_clearAmount);
+  float saturation = mix(mix(0.96, gain * (1.3 + 0.39 * reduction), dark), 1.06, u_clearAmount);
+  vec3 glass = vec3(blackLift + Y * slope) + saturation * chroma;
+
+  // Subtle material veil & ambient tint (stronger veil on Panel tier, minimal on Clear)
+  float veilOpacity = mix(u_veilDark, u_veilLight, lightEnv);
+  vec3 veilColor = mix(vec3(0.06, 0.07, 0.11), vec3(0.97, 0.98, 1.0), lightEnv);
+  float effectiveVeil = veilOpacity
+                      * mix(0.24, 0.62, smoothstep(0.35, 0.72, veilOpacity))
+                      * (1.0 - 0.55 * t);
+  glass = mix(glass, veilColor, effectiveVeil);
   glass = mix(glass, u_tintColor, u_tintStrength * (1.0 - 0.50 * t) * (1.0 - 0.30 * lightEnv));
 
-  // SKILL.md §2 Layer 2: Oblique Top-Left Mirror Specular Sheen (120% 90% at 15% 0%)
-  vec2 sheenDelta = (capUv - vec2(0.15, 0.0)) / vec2(1.20, 0.90);
-  float obliqueSheen = exp(-dot(sheenDelta, sheenDelta) * 2.4) * mix(0.085, 0.045, lightEnv);
-  glass += vec3(obliqueSheen);
+  // Wide pane shoulder scatter for non-compact Regular panes
+  float widePane = (1.0 - u_isCompact) * (1.0 - u_clearAmount);
+  glass -= vec3(mix(0.015, 0.050 * dark, abs(n2.y)) * t * t * widePane);
 
-  // Total Internal Reflection (TIR) inner optical contour just inside bezel shoulder
-  float tirInner = exp(-pow((depth - 2.4) / 1.45, 2.0));
-  glass *= (1.0 - tirInner * mix(0.075, 0.085, lightEnv));
-
-  // SKILL.md §2 Four-Layer Specular Rim Architecture:
-  // 1. Top Specular Rim + 2. Bottom Fresnel Rim + 3. Full-perimeter Fresnel & Key/Rim + 4. Mouse 3D Specular
-  vec3 V = vec3(0.0, 0.0, 1.0);
-  float bezelMask = smoothstep(0.28, 0.94, t);
-  float fresnel = pow(1.0 - clamp(N.z, 0.0, 1.0), 3.8) * bezelMask;
-
-  vec3 L_key = normalize(vec3(-0.44, -0.70, 0.56));
-  vec3 L_rim = normalize(vec3(0.42, 0.66, 0.62));
-  float specKey = pow(max(dot(N, normalize(L_key + V)), 0.0), 56.0) * bezelMask;
-  float specRim = pow(max(dot(N, normalize(L_rim + V)), 0.0), 34.0) * bezelMask * 0.45;
-
-  float topRimMask = clamp(-n2.y, 0.0, 1.0);
-  float bottomRimMask = clamp(n2.y, 0.0, 1.0);
-  float topSpecularRim = exp(-pow(depth / 1.05, 2.0)) * (0.28 + 0.72 * pow(topRimMask, 1.3));
-  float bottomFresnelRim = exp(-pow(depth / 1.10, 2.0)) * 0.30 * pow(bottomRimMask, 1.4);
-
-  // Mouse-reactive 3D point-light highlight
+  // SKILL.md §3.4 Directional Specular Edge Gloss (brighten transmitted color, no flat white border)
+  float pixelPt = 1.0 / max(u_dpr, 1.0);
+  float refl = edgeGloss(depth, abs(n2.y), pixelPt);
   vec2 aspect = vec2(u_size.x / max(u_size.y, 1.0), 1.0);
   vec2 mDelta = (u_mouse - clamp(capUv, vec2(-0.3), vec2(1.3))) * aspect;
-  vec3 L_mouse = normalize(vec3(mDelta * 1.9, 0.52));
-  float mouseBezelSpec = pow(max(dot(N, normalize(L_mouse + V)), 0.0), 42.0) * bezelMask;
-  float mouseFaceGlow = exp(-dot(mDelta, mDelta) * 4.6) * (0.05 * (1.0 - 0.55 * lightEnv));
-  float mouseSpec = u_mouseActive * (mouseBezelSpec * 0.40 + mouseFaceGlow);
+  float mouseFaceGlow = u_mouseActive * exp(-dot(mDelta, mDelta) * 4.6) * mix(0.045, 0.02, lightEnv);
+  vec3 exposed = glass * mix(0.912, 1.267, u_clearAmount) + vec3(mix(0.147, 0.20, u_clearAmount));
+  glass = mix(glass, exposed, clamp(refl + mouseFaceGlow, 0.0, 1.0));
 
-  float specEnergy = fresnel * mix(0.28, 0.17, lightEnv)
-                   + specKey * mix(0.60, 0.40, lightEnv)
-                   + specRim * mix(0.34, 0.22, lightEnv)
-                   + topSpecularRim * mix(0.54, 0.36, lightEnv)
-                   + bottomFresnelRim * mix(0.32, 0.18, lightEnv)
-                   + mouseSpec;
-  float compressedSpec = 1.0 - exp(-specEnergy * 1.18);
-  glass = mix(glass, vec3(1.0), clamp(compressedSpec, 0.0, 0.86));
+  // SKILL.md §3.6 Contact Illumination saturated color-dodge lift
+  if (contactWeight > 0.001) {
+    vec3 liftCol = mix(vec3(0.88, 0.94, 1.0), vec3(1.0), lightEnv);
+    vec3 dodged = glass / max(vec3(0.25), 1.0 - liftCol * (contactWeight * mix(0.32, 0.18, lightEnv)));
+    glass = mix(glass, min(dodged, vec3(1.0)), contactWeight * mix(0.45, 0.28, lightEnv));
+  }
 
   // iPadOS Siri / Apple Intelligence Viscous Emergence Prismatic Luminescence
   if (u_siriGlow > 0.002) {
-    float capBoxOnly = sdRoundedBox(p, halfSize, r);
+    float capBoxOnly = sdCapsuleBody(p, halfSize, r);
     // Intensify inside the stretching capillary meniscus neck & along the curved outer bezel rim
     float inNeckMask = smoothstep(-3.0, 7.0, capBoxOnly);
-    float siriRimMask = max(pow(t, 1.55) * 0.78, inNeckMask * 0.95);
+    float siriRimMask = max((t > 1e-4 ? pow(t, 1.55) : 0.0) * 0.78, inNeckMask * 0.95);
     float wavePhase = capUv.x * 0.85 - u_time * 0.55 + inNeckMask * 0.22;
     vec3 siriCol = siriPrismPalette(wavePhase);
-    float siriAmt = u_siriGlow * siriRimMask * mix(0.58, 0.44, lightEnv);
-    glass = clamp(mix(glass, siriCol, siriAmt * 0.55) + siriCol * (siriAmt * 0.34), 0.0, 1.0);
+    vec3 liftedSiri = mix(siriCol, vec3(1.0), 0.38 * lightEnv);
+    float siriAmt = u_siriGlow * siriRimMask * mix(0.58, 0.36, lightEnv);
+    float siriMixWeight = mix(0.55, 0.22, lightEnv);
+    glass = clamp(mix(glass, liftedSiri, siriAmt * siriMixWeight) + liftedSiri * (siriAmt * 0.34), 0.0, 1.0);
   }
 
-  // Crisp 0.85px outer meniscus contrast line on bright white backgrounds
-  float dirKey = clamp(dot(n2, normalize(vec2(-0.48, -0.78))), 0.0, 1.0);
-  float crispEdge = exp(-pow(depth / 0.85, 2.0)) * lightEnv * 0.13;
-  glass = mix(glass, vec3(0.10, 0.12, 0.16), crispEdge * (1.0 - dirKey * 0.72));
+  // Crisp 0.85pt outer meniscus contrast line ONLY on bright white backgrounds
+  if (lightEnv > 0.5) {
+    float dirKey = clamp(dot(n2, normalize(vec2(-0.48, -0.78))), 0.0, 1.0);
+    float dEdge = depth / 0.85;
+    float crispEdge = exp(-(dEdge * dEdge)) * smoothstep(0.5, 1.0, lightEnv) * 0.11;
+    glass = mix(glass, vec3(0.10, 0.12, 0.16), crispEdge * (1.0 - dirKey * 0.72));
+  }
 
   glass = clamp(glass, 0.0, 1.0);
-  outColor = vec4(glass * alpha, alpha);
+  if (shadowAlpha > 0.001) {
+    vec3 shadowCol = mix(vec3(0.0, 0.0, 0.0), vec3(0.06, 0.09, 0.16), lightEnv);
+    vec3 outRgb = glass * alpha + shadowCol * shadowAlpha;
+    float outA = clamp(alpha + shadowAlpha, 0.0, 1.0);
+    outColor = vec4(outRgb, outA);
+  } else {
+    outColor = vec4(glass * alpha, alpha);
+  }
 }
 `;
 
@@ -737,22 +883,39 @@ interface UniformLocations {
   tintColor: WebGLUniformLocation | null;
   tintStrength: WebGLUniformLocation | null;
   bassPulse: WebGLUniformLocation | null;
+  clearAmount: WebGLUniformLocation | null;
+  isCompact: WebGLUniformLocation | null;
+  veilLight: WebGLUniformLocation | null;
+  veilDark: WebGLUniformLocation | null;
+  contactPos: WebGLUniformLocation | null;
+  contactPressure: WebGLUniformLocation | null;
+  contactDissipation: WebGLUniformLocation | null;
   edgeSide: WebGLUniformLocation | null;
   bezelLineY: WebGLUniformLocation | null;
   adhesion: WebGLUniformLocation | null;
   stretch: WebGLUniformLocation | null;
   siriGlow: WebGLUniformLocation | null;
   time: WebGLUniformLocation | null;
+  enableShadow: WebGLUniformLocation | null;
+  qualityTier: WebGLUniformLocation | null;
 }
 
 export interface LiquidGlassWebGLProps {
   surfaceRef?: React.RefObject<HTMLElement | null>;
   borderRadius: number;
+  /** Single-source analytical spring borderRadius ref from LiquidGlassSurface (0.00px desync with DOM clip) */
+  liveRadiusRef?: React.MutableRefObject<number>;
+  /** Optional same-frame borderRadius spring stepper returning whether radius is settled (0-frame DOM/WebGL sync) */
+  stepLiveRadiusRef?: React.MutableRefObject<((nowMs: number) => boolean) | null>;
   bezelWidth: number;
   refractStrength: number;
   frostRadius: number;
   tintColor: string;
   tintStrength: number;
+  clearAmount?: number;
+  isCompact?: boolean;
+  veilLight?: number;
+  veilDark?: number;
   bassPulse?: number;
   /** Optional zero-rerender spectrum store for live bassPulse modulation */
   spectrumStore?: SpectrumStore;
@@ -761,6 +924,8 @@ export interface LiquidGlassWebGLProps {
   mouseNormRef: React.MutableRefObject<{ x: number; y: number; active: boolean }>;
   /** Imperative wake handle populated by LiquidGlassWebGL so parent can wake rAF without setState */
   wakeDrawRef?: React.MutableRefObject<((extendMotionMs?: number) => void) | null>;
+  /** Imperative contact illumination handle (10Hz press / 2Hz release, strictly bounded to [0,1]) */
+  contactHandleRef?: React.MutableRefObject<ContactLightHandle | null>;
   /** Live mutable ref read directly at 60/120fps during viscous bezel pull & snap */
   viscousRef?: React.MutableRefObject<ViscousShaderParams>;
   enableEdgeBleed?: boolean;
@@ -779,20 +944,29 @@ const DEFAULT_VISCOUS: ViscousShaderParams = {
 };
 
 const MAX_WEBGL_DPR = 1.25;
+// Critically damped analytical spring synchronized with LIQUID_MORPH_SPRING (stiffness 400, damping 36, mass 0.80 -> response 0.281s, damping 1.0)
+const OPTICAL_MORPH_SPRING = { response: 0.28, damping: 1.0 } as const;
 
 export const LiquidGlassWebGL: React.FC<LiquidGlassWebGLProps> = React.memo(({
   surfaceRef,
   borderRadius,
+  liveRadiusRef,
+  stepLiveRadiusRef,
   bezelWidth,
   refractStrength,
   frostRadius,
   tintColor,
   tintStrength,
+  clearAmount = 0,
+  isCompact = false,
+  veilLight = 0.2,
+  veilDark = 0.34,
   bassPulse = 0,
   spectrumStore,
   isPlaying = false,
   mouseNormRef,
   wakeDrawRef,
+  contactHandleRef,
   viscousRef,
   enableEdgeBleed = false,
   paused = false,
@@ -815,6 +989,8 @@ export const LiquidGlassWebGL: React.FC<LiquidGlassWebGLProps> = React.memo(({
 
   const propsRef = useRef({
     surfaceRef,
+    liveRadiusRef,
+    stepLiveRadiusRef,
     viscousRef,
     mouseNormRef,
     borderRadius,
@@ -823,10 +999,17 @@ export const LiquidGlassWebGL: React.FC<LiquidGlassWebGLProps> = React.memo(({
     frostRadius,
     tintRgb,
     tintStrength,
+    clearAmount,
+    isCompact,
+    veilLight,
+    veilDark,
+    enableEdgeBleed,
   });
 
   propsRef.current = {
     surfaceRef,
+    liveRadiusRef,
+    stepLiveRadiusRef,
     viscousRef,
     mouseNormRef,
     borderRadius,
@@ -835,6 +1018,11 @@ export const LiquidGlassWebGL: React.FC<LiquidGlassWebGLProps> = React.memo(({
     frostRadius,
     tintRgb,
     tintStrength,
+    clearAmount,
+    isCompact,
+    veilLight,
+    veilDark,
+    enableEdgeBleed,
   };
 
   const callbacksRef = useRef({ onOpticalStateChange, onWebGLStatusChange });
@@ -857,9 +1045,46 @@ export const LiquidGlassWebGL: React.FC<LiquidGlassWebGLProps> = React.memo(({
     smoothMouseY: number;
     smoothMouseActive: number;
     smoothLightEnv: number;
+    hasInitializedOptical: boolean;
+    opticalSettled: boolean;
+    radiusSpring: SpringState;
+    bezelSpring: SpringState;
+    refractSpring: SpringState;
+    frostSpring: SpringState;
+    clearSpring: SpringState;
+    isCompactSpring: SpringState;
+    veilLightSpring: SpringState;
+    veilDarkSpring: SpringState;
+    tintStrengthSpring: SpringState;
+    qualityController: AdaptiveQualityController;
+    wasContinuousRaf: boolean;
+    prevContinuousRafMs: number;
     lastReportedInk: InkMode | null;
     lastReportedLive: boolean;
     needsDraw: boolean;
+    cachedCanvasRect: DOMRect | null;
+    cachedSurfaceRect: DOMRect | null;
+    rectDirtyUntil: number;
+    contactPhase: "idle" | "press" | "release";
+    contactPosX: number;
+    contactPosY: number;
+    contactStartMs: number;
+    contactReleaseIntensity: number;
+    contactPressure: number;
+    contactDissipation: number;
+    uniformCache: Float64Array;
+    lastViewportW: number;
+    lastViewportH: number;
+    lastDrawnGeom: {
+      cLeft: number;
+      cTop: number;
+      cW: number;
+      cH: number;
+      sW: number;
+      sH: number;
+      winW: number;
+      winH: number;
+    } | null;
   }>({
     gl: null,
     program: null,
@@ -876,10 +1101,38 @@ export const LiquidGlassWebGL: React.FC<LiquidGlassWebGLProps> = React.memo(({
     smoothMouseX: 0.28,
     smoothMouseY: 0.22,
     smoothMouseActive: 0,
-    smoothLightEnv: 0,
+    smoothLightEnv: backdropStream.getSnapshot().inkMode === "dark" ? 1 : 0,
+    hasInitializedOptical: false,
+    opticalSettled: true,
+    radiusSpring: { x: borderRadius, v: 0 },
+    bezelSpring: { x: bezelWidth, v: 0 },
+    refractSpring: { x: refractStrength, v: 0 },
+    frostSpring: { x: frostRadius, v: 0 },
+    clearSpring: { x: clearAmount, v: 0 },
+    isCompactSpring: { x: isCompact ? 1.0 : 0.0, v: 0 },
+    veilLightSpring: { x: veilLight, v: 0 },
+    veilDarkSpring: { x: veilDark, v: 0 },
+    tintStrengthSpring: { x: tintStrength, v: 0 },
+    qualityController: new AdaptiveQualityController(),
+    wasContinuousRaf: false,
+    prevContinuousRafMs: 0,
     lastReportedInk: null,
     lastReportedLive: false,
     needsDraw: false,
+    cachedCanvasRect: null,
+    cachedSurfaceRect: null,
+    rectDirtyUntil: 0,
+    contactPhase: "idle",
+    contactPosX: 0.5,
+    contactPosY: 0.5,
+    contactStartMs: 0,
+    contactReleaseIntensity: 0,
+    contactPressure: 0,
+    contactDissipation: 0,
+    uniformCache: new Float64Array(48).fill(Number.NaN),
+    lastViewportW: -1,
+    lastViewportH: -1,
+    lastDrawnGeom: null,
   });
 
   const scheduleDrawRef = useRef<(extendMotionMs?: number) => void>(() => {});
@@ -948,7 +1201,10 @@ export const LiquidGlassWebGL: React.FC<LiquidGlassWebGLProps> = React.memo(({
       state.texW = 1;
       state.texH = 1;
       state.uploadedFrameVersion = -1;
-      state.uniforms = {
+      state.uniformCache.fill(Number.NaN);
+      state.lastViewportW = -1;
+      state.lastViewportH = -1;
+      const uniforms: UniformLocations = {
         backdrop: gl.getUniformLocation(program, "u_backdrop"),
         canvasPx: gl.getUniformLocation(program, "u_canvasPx"),
         canvasSize: gl.getUniformLocation(program, "u_canvasSize"),
@@ -968,19 +1224,42 @@ export const LiquidGlassWebGL: React.FC<LiquidGlassWebGLProps> = React.memo(({
         tintColor: gl.getUniformLocation(program, "u_tintColor"),
         tintStrength: gl.getUniformLocation(program, "u_tintStrength"),
         bassPulse: gl.getUniformLocation(program, "u_bassPulse"),
+        clearAmount: gl.getUniformLocation(program, "u_clearAmount"),
+        isCompact: gl.getUniformLocation(program, "u_isCompact"),
+        veilLight: gl.getUniformLocation(program, "u_veilLight"),
+        veilDark: gl.getUniformLocation(program, "u_veilDark"),
+        contactPos: gl.getUniformLocation(program, "u_contactPos"),
+        contactPressure: gl.getUniformLocation(program, "u_contactPressure"),
+        contactDissipation: gl.getUniformLocation(program, "u_contactDissipation"),
         edgeSide: gl.getUniformLocation(program, "u_edgeSide"),
         bezelLineY: gl.getUniformLocation(program, "u_bezelLineY"),
         adhesion: gl.getUniformLocation(program, "u_adhesion"),
         stretch: gl.getUniformLocation(program, "u_stretch"),
         siriGlow: gl.getUniformLocation(program, "u_siriGlow"),
         time: gl.getUniformLocation(program, "u_time"),
+        enableShadow: gl.getUniformLocation(program, "u_enableShadow"),
+        qualityTier: gl.getUniformLocation(program, "u_qualityTier"),
       };
+      state.uniforms = uniforms;
+
+      // Single-program / single-VAO / single-texture context: bind static pipeline state once
+      gl.useProgram(program);
+      gl.bindVertexArray(vao);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.uniform1i(uniforms.backdrop, 0);
+      gl.clearColor(0, 0, 0, 0);
 
       callbacksRef.current.onWebGLStatusChange?.("ready");
       return true;
     };
 
-    const renderSync = (nowMs: number): boolean => {
+    const renderSync = (
+      nowMs: number,
+      wasContinuousRaf = false,
+      rafDeltaMs = 0,
+      skipQualityRecord = false,
+    ): boolean => {
       const gl = state.gl;
       const program = state.program;
       const vao = state.vao;
@@ -991,13 +1270,32 @@ export const LiquidGlassWebGL: React.FC<LiquidGlassWebGLProps> = React.memo(({
       const snap = backdropStream.getSnapshot();
       if (!snap.hasLiveBackdrop) return false;
 
-      const canvasRect = canvas.getBoundingClientRect();
-      if (canvasRect.width < 2 || canvasRect.height < 2) return false;
-
       const p = propsRef.current;
-      const hostEl = p.surfaceRef?.current ?? canvas.parentElement;
-      const surfaceRect = hostEl ? hostEl.getBoundingClientRect() : canvasRect;
+      const vNow = p.viscousRef?.current ?? DEFAULT_VISCOUS;
+      const layoutMoving =
+        nowMs < state.rectDirtyUntil ||
+        nowMs < state.motionUntil ||
+        !state.opticalSettled ||
+        vNow.adhesion > 0.002 ||
+        Math.abs(vNow.stretch) > 0.002 ||
+        !state.cachedCanvasRect ||
+        !state.cachedSurfaceRect;
+
+      if (layoutMoving) {
+        state.cachedCanvasRect = canvas.getBoundingClientRect();
+        const hostEl = p.surfaceRef?.current ?? canvas.parentElement;
+        state.cachedSurfaceRect = hostEl ? hostEl.getBoundingClientRect() : state.cachedCanvasRect;
+      }
+
+      const canvasRect = state.cachedCanvasRect!;
+      if (canvasRect.width < 2 || canvasRect.height < 2) return false;
+      const surfaceRect = state.cachedSurfaceRect!;
       if (surfaceRect.width < 2 || surfaceRect.height < 2) return false;
+
+      // Advance shared borderRadius spring to this exact rAF timestamp so DOM clip and WebGL u_radius have 0-frame desync
+      const liveRadiusSettled = p.stepLiveRadiusRef?.current
+        ? p.stepLiveRadiusRef.current(nowMs)
+        : true;
 
       const dpr = Math.min(MAX_WEBGL_DPR, Math.max(1, window.devicePixelRatio || 1));
       const targetPxW = Math.max(1, Math.round(canvasRect.width * dpr));
@@ -1009,10 +1307,6 @@ export const LiquidGlassWebGL: React.FC<LiquidGlassWebGLProps> = React.memo(({
       }
 
       if (snap.pixels && snap.frameVersion !== state.uploadedFrameVersion) {
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, texture);
-        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
         if (snap.width === state.texW && snap.height === state.texH) {
           gl.texSubImage2D(
             gl.TEXTURE_2D,
@@ -1044,12 +1338,16 @@ export const LiquidGlassWebGL: React.FC<LiquidGlassWebGLProps> = React.memo(({
         state.uploadedFrameVersion = snap.frameVersion;
       }
 
+      const cpuStartMs = performance.now();
       const prevMs = state.lastRenderMs;
       state.lastRenderMs = nowMs;
+      const rawGapMs = prevMs > 0 ? nowMs - prevMs : -1;
       const dtSec =
-        prevMs > 0
-          ? Math.min(0.05, Math.max(0.001, (nowMs - prevMs) / 1000))
-          : 1 / 60;
+        prevMs > 0 && rawGapMs <= 0
+          ? 0
+          : rawGapMs > 0 && rawGapMs <= 100
+            ? Math.min(0.05, rawGapMs / 1000)
+            : FIRST_FRAME_PRE_STEP_SEC;
       const expLerp = (k60: number) => 1 - Math.pow(1 - k60, dtSec * 60);
 
       const mouse = p.mouseNormRef.current;
@@ -1061,19 +1359,76 @@ export const LiquidGlassWebGL: React.FC<LiquidGlassWebGLProps> = React.memo(({
       const targetLightEnv = snap.inkMode === "dark" ? 1.0 : 0.0;
       state.smoothLightEnv += (targetLightEnv - state.smoothLightEnv) * expLerp(0.18);
 
+      // Spring bezel directly toward the target mode's bezelWidth so it moves in exact lockstep
+      // with LIQUID_MORPH_SPRING from frame 0 (shader keeps a generous halfShort * 0.96 safety ceiling).
+      const targetEffectiveBezel = Math.max(1.0, p.bezelWidth);
+      const targetIsCompact = p.isCompact ? 1.0 : 0.0;
+
+      // Smooth optical uniform morphing via critically damped analytical springs synchronized with LIQUID_MORPH_SPRING
+      const reducedMotion = prefersReducedMotionNow();
+      if (!state.hasInitializedOptical || reducedMotion) {
+        state.hasInitializedOptical = true;
+        const initR = p.liveRadiusRef && Number.isFinite(p.liveRadiusRef.current)
+          ? Math.max(0, p.liveRadiusRef.current)
+          : p.borderRadius;
+        state.radiusSpring = { x: initR, v: 0 };
+        state.bezelSpring = { x: targetEffectiveBezel, v: 0 };
+        state.refractSpring = { x: p.refractStrength, v: 0 };
+        state.frostSpring = { x: p.frostRadius, v: 0 };
+        state.clearSpring = { x: p.clearAmount, v: 0 };
+        state.isCompactSpring = { x: targetIsCompact, v: 0 };
+        state.veilLightSpring = { x: p.veilLight, v: 0 };
+        state.veilDarkSpring = { x: p.veilDark, v: 0 };
+        state.tintStrengthSpring = { x: p.tintStrength, v: 0 };
+        state.opticalSettled = liveRadiusSettled;
+      } else {
+        let allSettled = liveRadiusSettled;
+        const stepOpt = (spring: SpringState, target: number, tol: number): SpringState => {
+          const res = stepAnalyticalSpring(spring, target, dtSec, {
+            response: OPTICAL_MORPH_SPRING.response,
+            damping: OPTICAL_MORPH_SPRING.damping,
+            tol,
+          });
+          if (!res.settled) allSettled = false;
+          return { x: res.x, v: res.v };
+        };
+
+        if (p.liveRadiusRef) {
+          const liveR = p.liveRadiusRef.current;
+          state.radiusSpring = {
+            x: Number.isFinite(liveR) ? Math.max(0, liveR) : p.borderRadius,
+            v: 0,
+          };
+        } else {
+          state.radiusSpring = stepOpt(state.radiusSpring, p.borderRadius, 0.02);
+        }
+        state.bezelSpring = stepOpt(state.bezelSpring, targetEffectiveBezel, 0.02);
+        state.refractSpring = stepOpt(state.refractSpring, p.refractStrength, 0.02);
+        state.frostSpring = stepOpt(state.frostSpring, p.frostRadius, 0.01);
+        state.clearSpring = stepOpt(state.clearSpring, p.clearAmount, 0.002);
+        state.isCompactSpring = stepOpt(state.isCompactSpring, targetIsCompact, 0.002);
+        state.veilLightSpring = stepOpt(state.veilLightSpring, p.veilLight, 0.002);
+        state.veilDarkSpring = stepOpt(state.veilDarkSpring, p.veilDark, 0.002);
+        state.tintStrengthSpring = stepOpt(state.tintStrengthSpring, p.tintStrength, 0.002);
+        state.opticalSettled = allSettled;
+      }
+
       const winW = Math.max(1, window.innerWidth);
       const winH = Math.max(1, window.innerHeight);
       const winAspect = winW / winH;
       const snapAspect = snap.width / Math.max(1, snap.height);
 
-      let uvLeft = canvasRect.left / winW;
+      const uvLeft = canvasRect.left / winW;
       let uvTop = canvasRect.top / winH;
       const uvW = canvasRect.width / winW;
       let uvH = canvasRect.height / winH;
       const texLogicalW = winW;
       let texLogicalH = winH;
 
-      if (Math.abs(snapAspect - winAspect) > 0.04 && snap.width > 1 && snap.height > 1) {
+      // Only compensate for stale-height capture when aspect differs beyond integer rounding
+      // quantization of dst_h (up to ~1.5 texels), avoiding false scaling in compact mode.
+      const aspectQuantTol = Math.max(0.02, (1.5 * winAspect) / Math.max(1, snap.height));
+      if (Math.abs(snapAspect - winAspect) > aspectQuantTol && snap.width > 1 && snap.height > 1) {
         const capturedWinH = Math.max(1, winW / snapAspect);
         const isBottomAnchored = surfaceRect.top + surfaceRect.height * 0.5 > winH * 0.5;
         uvTop = isBottomAnchored
@@ -1083,6 +1438,11 @@ export const LiquidGlassWebGL: React.FC<LiquidGlassWebGLProps> = React.memo(({
         texLogicalH = capturedWinH;
       }
 
+      // Do NOT clamp uvLeft/uvTop to [0, 1 - uv]: canvasRect includes WEBGL_BLEED_X/Y which
+      // extends outside [0, winW/winH] (e.g. canvasRect.top ≈ -18px when top-docked). Clamping
+      // would shift the entire refracted background by |canvasRect.top| whenever uvH <= 1 and
+      // snap back when uvH > 1. Fragment shader clipMin/clipMax already guards out-of-bounds UVs.
+
       const capCenterX = surfaceRect.left - canvasRect.left + surfaceRect.width * 0.5;
       const capCenterY = surfaceRect.top - canvasRect.top + surfaceRect.height * 0.5;
       const centerWinY = surfaceRect.top + surfaceRect.height * 0.5;
@@ -1091,51 +1451,155 @@ export const LiquidGlassWebGL: React.FC<LiquidGlassWebGLProps> = React.memo(({
       const bezelLineY =
         v.edgeSide < 0 ? -centerWinY : v.edgeSide > 0 ? winH - centerWinY : -9999;
 
-      gl.viewport(0, 0, targetPxW, targetPxH);
-      gl.clearColor(0, 0, 0, 0);
+      // Evaluate SKILL.md §3.6 Contact Illumination analytical critically damped spring
+      if (state.contactPhase === "press") {
+        const ageSec = Math.max(0, (nowMs - state.contactStartMs) * 0.001);
+        const residual = evalContactSpring(ageSec, CONTACT_PRESS_HZ);
+        state.contactPressure = 1 - residual;
+        state.contactDissipation = 0;
+      } else if (state.contactPhase === "release") {
+        const ageSec = Math.max(0, (nowMs - state.contactStartMs) * 0.001);
+        const residual = evalContactSpring(ageSec, CONTACT_RELEASE_HZ);
+        const pressure = state.contactReleaseIntensity * residual;
+        if (residual === 0 || pressure <= 0.001) {
+          state.contactPhase = "idle";
+          state.contactPressure = 0;
+          state.contactDissipation = 0;
+        } else {
+          state.contactPressure = pressure;
+          state.contactDissipation = 1 - residual;
+        }
+      } else {
+        state.contactPressure = 0;
+        state.contactDissipation = 0;
+      }
+
+      if (state.lastViewportW !== targetPxW || state.lastViewportH !== targetPxH) {
+        gl.viewport(0, 0, targetPxW, targetPxH);
+        state.lastViewportW = targetPxW;
+        state.lastViewportH = targetPxH;
+      }
       gl.clear(gl.COLOR_BUFFER_BIT);
 
-      gl.useProgram(program);
-      gl.bindVertexArray(vao);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, texture);
+      const uc = state.uniformCache;
+      const set1f = (idx: number, loc: WebGLUniformLocation | null, v0: number) => {
+        if (uc[idx] !== v0) {
+          uc[idx] = v0;
+          gl.uniform1f(loc, v0);
+        }
+      };
+      const set2f = (idx: number, loc: WebGLUniformLocation | null, v0: number, v1: number) => {
+        if (uc[idx] !== v0 || uc[idx + 1] !== v1) {
+          uc[idx] = v0;
+          uc[idx + 1] = v1;
+          gl.uniform2f(loc, v0, v1);
+        }
+      };
+      const set3f = (
+        idx: number,
+        loc: WebGLUniformLocation | null,
+        v0: number,
+        v1: number,
+        v2: number,
+      ) => {
+        if (uc[idx] !== v0 || uc[idx + 1] !== v1 || uc[idx + 2] !== v2) {
+          uc[idx] = v0;
+          uc[idx + 1] = v1;
+          uc[idx + 2] = v2;
+          gl.uniform3f(loc, v0, v1, v2);
+        }
+      };
+      const set4f = (
+        idx: number,
+        loc: WebGLUniformLocation | null,
+        v0: number,
+        v1: number,
+        v2: number,
+        v3: number,
+      ) => {
+        if (uc[idx] !== v0 || uc[idx + 1] !== v1 || uc[idx + 2] !== v2 || uc[idx + 3] !== v3) {
+          uc[idx] = v0;
+          uc[idx + 1] = v1;
+          uc[idx + 2] = v2;
+          uc[idx + 3] = v3;
+          gl.uniform4f(loc, v0, v1, v2, v3);
+        }
+      };
 
-      gl.uniform1i(u.backdrop, 0);
-      gl.uniform2f(u.canvasPx, targetPxW, targetPxH);
-      gl.uniform2f(u.canvasSize, canvasRect.width, canvasRect.height);
-      gl.uniform2f(u.capsuleCenter, capCenterX, capCenterY);
-      gl.uniform2f(u.size, surfaceRect.width, surfaceRect.height);
-      gl.uniform1f(u.dpr, dpr);
-      gl.uniform1f(u.radius, p.borderRadius);
-      gl.uniform1f(u.bezelWidth, p.bezelWidth);
-      gl.uniform1f(u.refractStrength, p.refractStrength);
-      gl.uniform1f(u.frostRadius, p.frostRadius);
-      gl.uniform4f(u.winUvRect, uvLeft, uvTop, uvW, uvH);
-      gl.uniform2f(u.winSize, texLogicalW, texLogicalH);
-      gl.uniform1f(u.lightEnv, state.smoothLightEnv);
-      gl.uniform1f(u.isBgra, snap.isBgra ? 1.0 : 0.0);
-      gl.uniform2f(u.mouse, state.smoothMouseX, state.smoothMouseY);
-      gl.uniform1f(u.mouseActive, state.smoothMouseActive);
-      gl.uniform3f(u.tintColor, p.tintRgb[0], p.tintRgb[1], p.tintRgb[2]);
-      gl.uniform1f(u.tintStrength, p.tintStrength);
-      gl.uniform1f(u.bassPulse, liveBassPulseRef.current);
+      set2f(0, u.canvasPx, targetPxW, targetPxH);
+      set2f(2, u.canvasSize, canvasRect.width, canvasRect.height);
+      set2f(4, u.capsuleCenter, capCenterX, capCenterY);
+      set2f(6, u.size, surfaceRect.width, surfaceRect.height);
+      set1f(8, u.dpr, dpr);
+      set1f(9, u.radius, state.radiusSpring.x);
+      set1f(10, u.bezelWidth, state.bezelSpring.x);
+      set1f(11, u.refractStrength, state.refractSpring.x);
+      set1f(12, u.frostRadius, state.frostSpring.x);
+      set4f(13, u.winUvRect, uvLeft, uvTop, uvW, uvH);
+      set2f(17, u.winSize, texLogicalW, texLogicalH);
+      set1f(19, u.lightEnv, state.smoothLightEnv);
+      set1f(20, u.isBgra, snap.isBgra ? 1.0 : 0.0);
+      set2f(21, u.mouse, state.smoothMouseX, state.smoothMouseY);
+      set1f(23, u.mouseActive, state.smoothMouseActive);
+      set3f(24, u.tintColor, p.tintRgb[0], p.tintRgb[1], p.tintRgb[2]);
+      set1f(27, u.tintStrength, state.tintStrengthSpring.x);
+      set1f(28, u.bassPulse, liveBassPulseRef.current);
 
-      gl.uniform1f(u.edgeSide, v.edgeSide);
-      gl.uniform1f(u.bezelLineY, bezelLineY);
-      gl.uniform1f(u.adhesion, v.adhesion);
-      gl.uniform1f(u.stretch, v.stretch);
-      gl.uniform1f(u.siriGlow, v.siriGlow);
-      gl.uniform1f(u.time, (nowMs - state.startTimeMs) * 0.001);
+      set1f(29, u.clearAmount, state.clearSpring.x);
+      set1f(30, u.isCompact, state.isCompactSpring.x);
+      set1f(31, u.veilLight, state.veilLightSpring.x);
+      set1f(32, u.veilDark, state.veilDarkSpring.x);
+      set2f(33, u.contactPos, state.contactPosX, state.contactPosY);
+      set1f(35, u.contactPressure, state.contactPressure);
+      set1f(36, u.contactDissipation, state.contactDissipation);
+
+      set1f(37, u.edgeSide, v.edgeSide);
+      set1f(38, u.bezelLineY, bezelLineY);
+      set1f(39, u.adhesion, v.adhesion);
+      set1f(40, u.stretch, v.stretch);
+      set1f(41, u.siriGlow, v.siriGlow);
+      if (v.siriGlow > 0.002) {
+        set1f(42, u.time, (nowMs - state.startTimeMs) * 0.001);
+      }
+
+      const tierNum = state.qualityController.tierCode;
+      set1f(43, u.enableShadow, p.enableEdgeBleed ? 1.0 : 0.0);
+      set1f(44, u.qualityTier, tierNum);
 
       gl.drawArrays(gl.TRIANGLES, 0, 3);
+      state.lastDrawnGeom = {
+        cLeft: canvasRect.left,
+        cTop: canvasRect.top,
+        cW: canvasRect.width,
+        cH: canvasRect.height,
+        sW: surfaceRect.width,
+        sH: surfaceRect.height,
+        winW,
+        winH,
+      };
+      if (!skipQualityRecord) {
+        const cpuEncodeMs = Math.max(0, performance.now() - cpuStartMs);
+        const budgetMs = 1000 / Math.max(30, Math.min(360, backdropStream.getDisplayMaxHz()));
+        const effectiveWorkMs = Math.max(
+          cpuEncodeMs,
+          wasContinuousRaf ? Math.max(0, rafDeltaMs - budgetMs * 0.75) : cpuEncodeMs,
+        );
+        const elapsedMs = wasContinuousRaf ? rafDeltaMs : cpuEncodeMs;
+        state.qualityController.recordFrame(effectiveWorkMs, budgetMs, elapsedMs);
+      }
       state.needsDraw = false;
       return true;
     };
 
     const drawFrame = (now: number) => {
       state.rafId = null;
+      const isContinuous = state.wasContinuousRaf && state.prevContinuousRafMs > 0;
+      const rafDeltaMs = isContinuous ? Math.max(0, now - state.prevContinuousRafMs) : 0;
+      state.wasContinuousRaf = false;
+      state.prevContinuousRafMs = 0;
+
       if (pausedRef.current || (typeof document !== "undefined" && document.hidden)) return;
-      if (!renderSync(now)) return;
+      if (!renderSync(now, isContinuous, rafDeltaMs)) return;
 
       const p = propsRef.current;
       const mouse = p.mouseNormRef.current;
@@ -1151,7 +1615,22 @@ export const LiquidGlassWebGL: React.FC<LiquidGlassWebGLProps> = React.memo(({
           (Math.abs(mouse.x - state.smoothMouseX) > 0.003 ||
             Math.abs(mouse.y - state.smoothMouseY) > 0.003));
 
-      if (now < state.motionUntil || mouseSettling || viscousActive || lightEnvSettling) {
+      const contactSettling =
+        state.contactPhase === "release" ||
+        (state.contactPhase === "press" &&
+          evalContactSpring(Math.max(0, (now - state.contactStartMs) * 0.001), CONTACT_PRESS_HZ) > 0);
+      const uniformsSettling = !state.opticalSettled;
+
+      if (
+        now < state.motionUntil ||
+        mouseSettling ||
+        viscousActive ||
+        lightEnvSettling ||
+        contactSettling ||
+        uniformsSettling
+      ) {
+        state.wasContinuousRaf = true;
+        state.prevContinuousRafMs = now;
         state.rafId = window.requestAnimationFrame(drawFrame);
       }
     };
@@ -1164,12 +1643,36 @@ export const LiquidGlassWebGL: React.FC<LiquidGlassWebGLProps> = React.memo(({
       }
       state.needsDraw = true;
       if (state.rafId === null) {
-        state.lastRenderMs = 0;
         state.rafId = window.requestAnimationFrame(drawFrame);
       }
     };
     scheduleDrawRef.current = scheduleDraw;
     if (wakeDrawRef) wakeDrawRef.current = scheduleDraw;
+
+    if (contactHandleRef) {
+      contactHandleRef.current = {
+        press: (normX: number, normY: number) => {
+          // Confine strictly to pane bounds [0, 1] — never leak across gaps to adjacent controls
+          if (normX < 0 || normX > 1 || normY < 0 || normY > 1) return;
+          // Rapid re-touch starts a fresh press clock; never inherit fading release envelope
+          state.contactPhase = "press";
+          state.contactPosX = normX;
+          state.contactPosY = normY;
+          state.contactStartMs = performance.now();
+          state.contactDissipation = 0;
+          scheduleDraw(0);
+        },
+        release: () => {
+          if (state.contactPhase !== "press") return;
+          const ageSec = Math.max(0, (performance.now() - state.contactStartMs) * 0.001);
+          const currentIntensity = 1 - evalContactSpring(ageSec, CONTACT_PRESS_HZ);
+          state.contactReleaseIntensity = currentIntensity;
+          state.contactPhase = "release";
+          state.contactStartMs = performance.now();
+          scheduleDraw(0);
+        },
+      };
+    }
 
     if (!initGL()) return;
 
@@ -1179,6 +1682,9 @@ export const LiquidGlassWebGL: React.FC<LiquidGlassWebGLProps> = React.memo(({
         window.cancelAnimationFrame(state.rafId);
         state.rafId = null;
       }
+      state.wasContinuousRaf = false;
+      state.prevContinuousRafMs = 0;
+      state.lastDrawnGeom = null;
       callbacksRef.current.onWebGLStatusChange?.("context-lost");
     };
 
@@ -1189,9 +1695,36 @@ export const LiquidGlassWebGL: React.FC<LiquidGlassWebGLProps> = React.memo(({
       }
     };
 
+    const hasGeometryDelta = (): boolean => {
+      const prev = state.lastDrawnGeom;
+      if (!prev) return true;
+      const winW = Math.max(1, window.innerWidth);
+      const winH = Math.max(1, window.innerHeight);
+      if (Math.abs(winW - prev.winW) > 0.25 || Math.abs(winH - prev.winH) > 0.25) {
+        return true;
+      }
+      const nextCanvasRect = canvas.getBoundingClientRect();
+      const hostElNow = propsRef.current.surfaceRef?.current ?? canvas.parentElement;
+      const nextSurfaceRect = hostElNow ? hostElNow.getBoundingClientRect() : nextCanvasRect;
+      state.cachedCanvasRect = nextCanvasRect;
+      state.cachedSurfaceRect = nextSurfaceRect;
+      return (
+        Math.abs(nextCanvasRect.left - prev.cLeft) > 0.25 ||
+        Math.abs(nextCanvasRect.top - prev.cTop) > 0.25 ||
+        Math.abs(nextCanvasRect.width - prev.cW) > 0.25 ||
+        Math.abs(nextCanvasRect.height - prev.cH) > 0.25 ||
+        Math.abs(nextSurfaceRect.width - prev.sW) > 0.25 ||
+        Math.abs(nextSurfaceRect.height - prev.sH) > 0.25
+      );
+    };
+
     const onWindowResize = () => {
-      backdropStream.setMotionBoost(320);
-      backdropStream.pollNow();
+      if (pausedRef.current || document.hidden) return;
+      const now = performance.now();
+      state.rectDirtyUntil = now + 450;
+      if (hasGeometryDelta()) {
+        renderSync(now, false, 0, true);
+      }
       scheduleDraw(280);
     };
 
@@ -1201,7 +1734,10 @@ export const LiquidGlassWebGL: React.FC<LiquidGlassWebGLProps> = React.memo(({
           window.cancelAnimationFrame(state.rafId);
           state.rafId = null;
         }
+        state.wasContinuousRaf = false;
+        state.prevContinuousRafMs = 0;
       } else if (!pausedRef.current) {
+        state.rectDirtyUntil = performance.now() + 300;
         scheduleDraw(200);
       }
     };
@@ -1215,6 +1751,14 @@ export const LiquidGlassWebGL: React.FC<LiquidGlassWebGLProps> = React.memo(({
       typeof ResizeObserver !== "undefined"
         ? new ResizeObserver(() => {
             if (pausedRef.current || document.hidden) return;
+            const now = performance.now();
+            state.rectDirtyUntil = now + 420;
+            // Re-render synchronously inside ResizeObserver (post-layout, pre-paint) ONLY when
+            // geometry actually differs from the last drawn frame, preventing 2x per-frame draws
+            // and keeping qualityController metrics unpolluted while guaranteeing 0-frame stretch.
+            if (hasGeometryDelta()) {
+              renderSync(now, false, 0, true);
+            }
             scheduleDraw(260);
           })
         : null;
@@ -1245,8 +1789,9 @@ export const LiquidGlassWebGL: React.FC<LiquidGlassWebGLProps> = React.memo(({
       state.uniforms = null;
       scheduleDrawRef.current = () => {};
       if (wakeDrawRef) wakeDrawRef.current = null;
+      if (contactHandleRef) contactHandleRef.current = null;
     };
-  }, [wakeDrawRef]);
+  }, [wakeDrawRef, contactHandleRef]);
 
   // Direct zero-rerender subscription to audio bassPulse
   useEffect(() => {
@@ -1273,6 +1818,8 @@ export const LiquidGlassWebGL: React.FC<LiquidGlassWebGLProps> = React.memo(({
         window.cancelAnimationFrame(state.rafId);
         state.rafId = null;
       }
+      state.wasContinuousRaf = false;
+      state.prevContinuousRafMs = 0;
       return;
     }
 
@@ -1310,11 +1857,16 @@ export const LiquidGlassWebGL: React.FC<LiquidGlassWebGLProps> = React.memo(({
     frostRadius,
     tintColor,
     tintStrength,
+    clearAmount,
+    isCompact,
+    veilLight,
+    veilDark,
     bassPulse,
   ]);
 
   useEffect(() => {
     if (paused) return;
+    glStateRef.current.rectDirtyUntil = performance.now() + 650;
     scheduleDrawRef.current(620);
   }, [paused, motionNonce]);
 

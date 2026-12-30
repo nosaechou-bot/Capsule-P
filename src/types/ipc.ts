@@ -13,7 +13,11 @@ export interface MediaState {
   isPlaying: boolean;
   positionSecs: number;
   durationSecs: number;
+  playbackRate?: number;
+  canSeek?: boolean;
+  timelineUpdatedAtMs?: number;
   thumbnailBase64: string | null;
+  thumbnailUnchanged?: boolean;
   availableSources: MediaSourceInfo[];
 }
 
@@ -21,6 +25,9 @@ export interface MediaTimelineUpdate {
   isPlaying: boolean;
   positionSecs: number;
   durationSecs: number;
+  playbackRate?: number;
+  canSeek?: boolean;
+  timelineUpdatedAtMs?: number;
 }
 
 export interface AudioSessionItem {
@@ -87,8 +94,6 @@ export type InkMode = "light" | "dark";
 export type DisplayMode =
   | "compact"
   | "expanded"
-  | "strip"
-  | "pulse"
   | "waterdrop";
 
 export type DockPosition =
@@ -110,11 +115,25 @@ export type MicroHudWidget = "clock" | "pomodoro" | "mixer";
 
 export type BackdropRefreshRate = "30hz" | "60hz" | "auto";
 
+export interface SystemMetricsSample {
+  cpuPct: number;
+  gpuPct: number;
+  ramPct: number;
+  ramUsedGb: number;
+  ramTotalGb: number;
+  cpuTempC: number | null;
+  gpuTempC: number | null;
+  gpuAvailable?: boolean;
+  hasData?: boolean;
+  isSimulated?: boolean;
+}
+
 export interface AppSettings {
   language: AppLanguage;
   theme: ThemeMode;
   displayMode: DisplayMode;
   backdropRefreshRate: BackdropRefreshRate;
+  allowScreenCapture: boolean;
   dockPosition: DockPosition;
   visibilityMode: VisibilityMode;
   popOnTrackChange: boolean;
@@ -131,6 +150,11 @@ export interface AppSettings {
   eqActivePresetId: string;
   eqPerAppPresets: Record<string, string>;
   funZeroUiWaterdrop: boolean;
+  funDropShelfEnabled: boolean;
+  funHardwareMonitorEnabled: boolean;
+  funWeeklyRecapEnabled: boolean;
+  funMiniRpgEnabled: boolean;
+  devModeUnlocked: boolean;
   autoStart: boolean;
   autoCheckUpdates: boolean;
   schemaVersion?: number;
@@ -141,6 +165,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   theme: "liquid-glass",
   displayMode: "compact",
   backdropRefreshRate: "60hz",
+  allowScreenCapture: false,
   dockPosition: "top-center",
   visibilityMode: "edge-autohide",
   popOnTrackChange: true,
@@ -157,6 +182,11 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   eqActivePresetId: "flat",
   eqPerAppPresets: {},
   funZeroUiWaterdrop: false,
+  funDropShelfEnabled: false,
+  funHardwareMonitorEnabled: false,
+  funWeeklyRecapEnabled: false,
+  funMiniRpgEnabled: false,
+  devModeUnlocked: false,
   autoStart: false,
   autoCheckUpdates: true,
   schemaVersion: 2,
@@ -210,14 +240,24 @@ export const EQ_PRESET_LABELS: Record<string, string> = {
   rock: "搖滾",
 };
 
+export interface ShelfNativeDropPayload {
+  paths: string[];
+  url: string | null;
+  text: string | null;
+}
+
 export const IPC_EVENTS = {
   MEDIA_STATE_CHANGED: "media:state-changed",
   MEDIA_TIMELINE_CHANGED: "media:timeline-changed",
   SPECTRUM_FRAME: "visualizer:spectrum-frame",
+  SPECTRUM_COMPACT: "visualizer:spectrum-compact",
   AUDIO_SESSIONS_CHANGED: "audio:sessions-changed",
   SETTINGS_CHANGED: "settings:changed",
   WINDOW_CLICK_THROUGH_CHANGED: "window:click-through-changed",
   SLEEP_TIMER_STATUS: "sleep-timer-status",
   CAPSULE_VISIBILITY_CHANGED: "capsule-visibility-changed",
   UPDATE_STATUS: "updater:status",
+  SHELF_DRAG_ENTER: "shelf:drag-enter",
+  SHELF_DRAG_LEAVE: "shelf:drag-leave",
+  SHELF_DROP: "shelf:drop",
 } as const;

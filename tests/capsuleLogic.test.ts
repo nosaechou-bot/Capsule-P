@@ -1,3 +1,17 @@
+import {
+  MAX_SHELF_ITEMS,
+  addShelfItems,
+  canOpenShelfItem,
+  createShelfItemFromPath,
+  createShelfItemFromTextOrUrl,
+  extractShelfItemsFromNativePayload,
+  inferShelfItemKind,
+  isHttpUrl,
+  isWindowsAbsolutePath,
+  parseStoredShelfItems,
+  removeShelfItem,
+  summarizeShelfLabel,
+} from "../src/utils/dropShelf.ts";
 import { describe, it } from "node:test";
 import {
   DEFAULT_DYNAMIC_PALETTE,
@@ -6,9 +20,18 @@ import {
 } from "../src/utils/colorExtract.ts";
 import { createVolumeIpcScheduler } from "../src/utils/volumeThrottle.ts";
 import {
+  EMPTY_SYSTEM_METRICS,
+  formatExpandedSubLabel,
+  formatMetricTooltip,
+  isSameSystemMetrics,
+  resolveMetricStrokeColor,
+  sanitizeSystemMetrics,
+} from "../src/utils/hardwareMetrics.ts";
+import {
   GITHUB_RELEASES_API,
   checkForGitHubUpdate,
   compareSemver,
+  extractSha256FromRelease,
   parseGitHubReleasePayload,
 } from "../src/utils/updater.ts";
 import assert from "node:assert/strict";
@@ -18,20 +41,30 @@ import {
   BACKDROP_IDLE_INTERVAL_MS,
   CAPSULE_EXPANDED_MAX_HEIGHT,
   CAPSULE_EXPANDED_MIN_HEIGHT,
+  DROP_SHELF_MAX_WIDTH_PX,
   POMODORO_BREAK_SECS,
   POMODORO_WORK_SECS,
   areCapsuleHitRectsEqual,
   computeBackdropPollSchedule,
   computeCapsuleWindowSize,
   computeContinuousSliderGeometry,
+  computeDropShelfOverflow,
+  computeEqBarScales,
+  computeEqBarScalesInto,
   computeExpandedCapsuleHeight,
+  computeExtrapolatedMediaPosition,
+  computeMarqueeOverflowPx,
   createInitialPomodoro,
   createSleepTimerStateForPreset,
+  decodeCompactSpectrumFrame,
+  decodeCompactSpectrumFrameInto,
   dockFlexAlign,
+  dockStackCrossAlign,
   findMatchingAudioSession,
   formatSleepTimerStatus,
   formatTime,
   getNextEqPreset,
+  isLiveOrIndeterminateStream,
   mergeEqPresets,
   normalizeCapsuleHitRects,
   reconcileSleepTimerStatus,
@@ -43,6 +76,19 @@ import {
   togglePomodoro,
 } from "../src/utils/capsuleLogic.ts";
 import { BUILTIN_EQ_PRESETS } from "../src/types/ipc.ts";
+import * as listeningRecap from "../src/utils/listeningRecap.ts";
+import {
+  buildWeeklyRecapSummary,
+  clearListeningWeekStore,
+  createEmptyListeningWeek,
+  ensureCurrentListeningWeek,
+  formatListeningDuration,
+  LEGACY_LISTENING_RECAP_STORAGE_KEY,
+  LISTENING_RECAP_STORAGE_KEY,
+  loadListeningWeekStore,
+  markWeeklyRecapSeen,
+  recordListeningTick,
+} from "../src/utils/listeningRecap.ts";
 
 describe("formatTime", () => {
   it("formats valid durations and guards negatives/NaN", () => {
@@ -362,12 +408,12 @@ describe("Capsule window geometry and dock alignment", () => {
       hudWidget: "clock",
     });
 
-    assert.equal(mixer0, 212);
-    assert.equal(mixer1, 246);
-    assert.equal(mixer2, 274);
-    assert.equal(mixer3, 302);
-    assert.equal(mixer5, 358);
-    assert.equal(mixer6, 362);
+    assert.equal(mixer0, 224);
+    assert.equal(mixer1, 258);
+    assert.equal(mixer2, 286);
+    assert.equal(mixer3, 314);
+    assert.equal(mixer5, 370);
+    assert.equal(mixer6, 374);
     assert.equal(mixer6, mixer10); // capped at max-h-[144px]
     assert.equal(mixer6Sleep, mixer6 + 21);
 
@@ -650,6 +696,27 @@ describe("resolvePopoverGlassVisuals", () => {
     assert.equal(lightGlass.effectiveInkMode, "dark");
     assert.equal(lightGlass.spotlightIdleOpacity, 0);
     assert.ok(lightGlass.background.includes("232, 237, 246"));
+    // Standard floating popover elevation stays tucked (8px Y / 18px blur / -6px spread)
+    assert.ok(darkGlass.outerElevationShadow.includes("0 8px 18px -6px"));
+    assert.ok(lightGlass.outerElevationShadow.includes("0 8px 18px -6px"));
+
+    // Embedded popover (inside overflow-hidden capsule shell) uses extra-compact shadow footprint
+    const embeddedDark = resolvePopoverGlassVisuals({
+      theme: "liquid-glass",
+      inkMode: "light",
+      reducedTransparency: false,
+      highContrast: false,
+      embedded: true,
+    });
+    const embeddedLight = resolvePopoverGlassVisuals({
+      theme: "liquid-glass",
+      inkMode: "dark",
+      reducedTransparency: false,
+      highContrast: false,
+      embedded: true,
+    });
+    assert.ok(embeddedDark.outerElevationShadow.includes("0 5px 12px -4px"));
+    assert.ok(embeddedLight.outerElevationShadow.includes("0 5px 12px -4px"));
   });
 
   it("keeps dark-bodied spotify and dynamic popovers on light ink even if inkMode is dark", () => {
@@ -684,6 +751,42 @@ describe("resolvePopoverGlassVisuals", () => {
     assert.equal(reduced.sheenBackground, "none");
     assert.equal(reduced.spotlightBackground, "none");
     assert.equal(reduced.backdropFilter, undefined);
+  });
+});
+
+describe("Marquee & Drop Shelf stable layout helpers", () => {
+  it("computes marquee overflow with 2px hysteresis and zero padding feedback", () => {
+    assert.equal(computeMarqueeOverflowPx(140, 120), 0);
+    assert.equal(computeMarqueeOverflowPx(140, 142), 0);
+    assert.equal(computeMarqueeOverflowPx(140, 175), 35);
+    // Small 1-2px subpixel layout fluctuations preserve previous overflow instead of restarting marquee
+    assert.equal(computeMarqueeOverflowPx(140, 176.4, 35), 35);
+    assert.equal(computeMarqueeOverflowPx(140, 174, 35), 35);
+    // Larger width expansion cleanly updates or disables marquee
+    assert.equal(computeMarqueeOverflowPx(180, 175, 35), 0);
+    // Guards invalid / non-finite numbers
+    assert.equal(computeMarqueeOverflowPx(0, 100), 0);
+    assert.equal(computeMarqueeOverflowPx(Number.NaN, 100), 0);
+  });
+
+  it("evaluates drop shelf overflow against fixed budget without compact-width self-trapping", () => {
+    // 310px of chips exceeds compact capsule width (272px) but fits within 356px budget (no overflow!)
+    const fitsIn356 = computeDropShelfOverflow(310, 412);
+    assert.equal(fitsIn356.budgetWidth, DROP_SHELF_MAX_WIDTH_PX);
+    assert.equal(fitsIn356.hasOverflow, false);
+
+    // 420px exceeds 356px budget -> enables horizontal scroll at 356px
+    const overflows = computeDropShelfOverflow(420, 412);
+    assert.equal(overflows.budgetWidth, DROP_SHELF_MAX_WIDTH_PX);
+    assert.equal(overflows.hasOverflow, true);
+
+    // Removing an item back down to 310px exits overflow cleanly (never self-traps)
+    assert.equal(computeDropShelfOverflow(310, 412).hasOverflow, false);
+
+    // Narrow preview viewport clamps budget gracefully without collapsing below 240px
+    const narrow = computeDropShelfOverflow(300, 320);
+    assert.equal(narrow.budgetWidth, 268);
+    assert.equal(narrow.hasOverflow, true);
   });
 });
 
@@ -785,6 +888,715 @@ describe("GitHub Releases auto-updater (zero extra servers)", () => {
     assert.equal(calledUrl, GITHUB_RELEASES_API);
     assert.equal(out.hasUpdate, false);
   });
+  it("handles SemVer prerelease precedence and extracts SHA-256 digests", () => {
+    assert.ok(compareSemver("1.0.1", "1.0.1-rc.1") > 0);
+    assert.ok(compareSemver("1.0.1-rc.1", "1.0.1") < 0);
+    assert.ok(compareSemver("1.0.1-rc.2", "1.0.1-rc.1") > 0);
+    assert.equal(compareSemver("1.0.1-beta.1", "1.0.1-beta.1"), 0);
+
+    const validHash = "a".repeat(64);
+    assert.equal(
+      extractSha256FromRelease("setup.exe", `sha256:${validHash.toUpperCase()}`, ""),
+      validHash,
+    );
+    assert.equal(
+      extractSha256FromRelease(
+        "Capsule_P_1.0.2_x64-setup.exe",
+        undefined,
+        `Checksums:\n${validHash}  Capsule_P_1.0.2_x64-setup.exe\n`,
+      ),
+      validHash,
+    );
+    assert.equal(
+      extractSha256FromRelease("setup.exe", "sha256:not-a-valid-hex", ""),
+      null,
+    );
+
+    const parsed = parseGitHubReleasePayload("1.0.0", {
+      tag_name: "v1.0.2",
+      html_url: "https://github.com/nosaechou-bot/Capsule-P/releases/tag/v1.0.2",
+      assets: [
+        {
+          name: "Capsule_P_1.0.2_x64-setup.exe",
+          browser_download_url:
+            "https://github.com/nosaechou-bot/Capsule-P/releases/download/v1.0.2/Capsule_P_1.0.2_x64-setup.exe",
+          digest: `sha256:${validHash}`,
+        },
+      ],
+    });
+    assert.equal(parsed.sha256, validHash);
+  });
 });
 
+describe("Browser audio timeline extrapolation & live stream detection", () => {
+  it("extrapolates static browser snapshots smoothly across 1x, 1.5x, and 2x playback rates", () => {
+    const baseAnchor = {
+      positionSecs: 30,
+      durationSecs: 240,
+      isPlaying: true,
+      playbackRate: 1.0,
+      canSeek: true,
+      anchorNowMs: 10_000,
+    };
+    assert.equal(computeExtrapolatedMediaPosition(baseAnchor, 14_000), 34);
 
+    // 1.5x YouTube/podcast speed
+    assert.equal(
+      computeExtrapolatedMediaPosition({ ...baseAnchor, playbackRate: 1.5 }, 14_000),
+      36,
+    );
+
+    // 2.0x speed clamps cleanly at durationSecs
+    assert.equal(
+      computeExtrapolatedMediaPosition(
+        { ...baseAnchor, positionSecs: 235, playbackRate: 2.0 },
+        15_000,
+      ),
+      240,
+    );
+
+    // Paused freezes at anchor position
+    assert.equal(
+      computeExtrapolatedMediaPosition({ ...baseAnchor, isPlaying: false }, 25_000),
+      30,
+    );
+
+    // Invalid playbackRate falls back safely to 1.0x
+    assert.equal(
+      computeExtrapolatedMediaPosition({ ...baseAnchor, playbackRate: 0 }, 13_000),
+      33,
+    );
+  });
+
+  it("handles live / indeterminate streams without clamping at 0:00", () => {
+    const liveAnchor = {
+      positionSecs: 120,
+      durationSecs: 0,
+      isPlaying: true,
+      playbackRate: 1.0,
+      canSeek: false,
+      anchorNowMs: 5_000,
+    };
+    assert.equal(
+      isLiveOrIndeterminateStream({ durationSecs: 0, isPlaying: true }),
+      true,
+    );
+    assert.equal(
+      isLiveOrIndeterminateStream({ durationSecs: 240, isPlaying: true }),
+      false,
+    );
+    assert.equal(
+      isLiveOrIndeterminateStream({ durationSecs: 0, isPlaying: false }),
+      false,
+    );
+    assert.equal(computeExtrapolatedMediaPosition(liveAnchor, 15_000), 130);
+  });
+});
+
+describe("Compact binary FFT spectrum decoding", () => {
+  it("decodes 18-byte bars-only frames and 66-byte full waveform frames", () => {
+    // 18-byte bars-only frame (flags=0, bass=128, 16 bars)
+    const compact = new Uint8Array(18);
+    compact[0] = 0;
+    compact[1] = 255;
+    compact[2] = 0;
+    compact[3] = 255;
+    const compactB64 = Buffer.from(compact).toString("base64");
+    const decodedCompact = decodeCompactSpectrumFrame(compactB64);
+    assert.ok(decodedCompact);
+    assert.equal(decodedCompact.bassEnergy, 1);
+    assert.equal(decodedCompact.bars.length, 16);
+    assert.equal(decodedCompact.bars[0], 0);
+    assert.equal(decodedCompact.bars[1], 1);
+    assert.equal(decodedCompact.wave.length, 48);
+    assert.equal(decodedCompact.wave[0], 0);
+
+    // 66-byte full waveform frame (flags=1, bass=0, 16 bars, 48 signed waveform samples)
+    const full = new Uint8Array(66);
+    full[0] = 1;
+    full[1] = 0;
+    full[18] = 255; // +1.0
+    full[19] = 0; // -1.0
+    const fullB64 = Buffer.from(full).toString("base64");
+    const decodedFull = decodeCompactSpectrumFrame(fullB64);
+    assert.ok(decodedFull);
+    assert.ok(Math.abs(decodedFull.wave[0] - 1) < 0.01);
+    assert.ok(Math.abs(decodedFull.wave[1] + 1) < 0.01);
+
+    // Malformed / truncated input returns null safely
+    assert.equal(decodeCompactSpectrumFrame("abc"), null);
+    assert.equal(decodeCompactSpectrumFrame(""), null);
+  });
+});
+
+describe("Weekly listening recap & standalone fun modules", () => {
+  it("accumulates real weekly listening recap stats without seed data", () => {
+    assert.equal("createPreviewSeedWeek" in listeningRecap, false);
+
+    // Empty store without storage returns strictly empty summary (no unseen dot ping)
+    const emptyMon = new Date(2026, 3, 20, 10, 0, 0); // Monday 2026-04-20
+    const initialStore = loadListeningWeekStore(emptyMon);
+    const emptySummary = buildWeeklyRecapSummary(initialStore);
+    assert.equal(emptySummary.isEmpty, true);
+    assert.equal(emptySummary.totalSecs, 0);
+    assert.equal(emptySummary.totalPlays, 0);
+    assert.equal(emptySummary.topTracks.length, 0);
+    assert.equal(emptySummary.topArtists.length, 0);
+    assert.equal(emptySummary.peakDayIdx, -1);
+    assert.equal(emptySummary.peakTimeSlotIdx, -1);
+    assert.equal(emptySummary.hasUnseenDot, false);
+
+    // Real duration formatting
+    assert.equal(formatListeningDuration(0), "0m");
+    assert.equal(formatListeningDuration(25), "<1m");
+    assert.equal(formatListeningDuration(720), "12m");
+    assert.equal(formatListeningDuration(3590), "1h");
+    assert.equal(formatListeningDuration(5400), "1.5h");
+
+    // Accumulate across hours, artists, and focus mode; clamp oversized deltas to 60s
+    const monMorning = new Date(2026, 3, 20, 9, 0, 0); // slot 1 (06-11)
+    const tueNight = new Date(2026, 3, 21, 21, 0, 0); // slot 3 (18-23)
+    let week = createEmptyListeningWeek(monMorning);
+    week = recordListeningTick(week, {
+      title: "Track A",
+      artist: "Artist 1",
+      deltaSecs: 180, // clamped to 60
+      isNewTrack: true,
+      isFocusActive: true,
+      now: monMorning,
+    });
+    assert.equal(week.dailySecs[0], 60);
+    assert.equal(week.focusSecs, 60);
+    assert.equal(week.hourlySecs[9], 60);
+
+    week = recordListeningTick(week, {
+      title: "Track B",
+      artist: "Artist 2",
+      deltaSecs: 50,
+      isNewTrack: true,
+      now: tueNight,
+    });
+    week = recordListeningTick(week, {
+      title: "Track B",
+      artist: "Artist 2",
+      deltaSecs: 40,
+      isNewTrack: true,
+      now: tueNight,
+    });
+    week = recordListeningTick(week, {
+      title: "Track C",
+      artist: "Artist 1",
+      deltaSecs: 60,
+      isNewTrack: true,
+      now: tueNight,
+    });
+
+    const summary = buildWeeklyRecapSummary(week);
+    assert.equal(summary.isEmpty, false);
+    assert.equal(summary.hasUnseenDot, true);
+    assert.equal(summary.totalSecs, 210);
+    assert.equal(summary.focusSecs, 60);
+    assert.equal(summary.peakDayIdx, 1); // Tuesday (150s > Monday 60s)
+    assert.deepEqual(summary.timeSlotSecs, [0, 60, 0, 150]);
+    assert.equal(summary.peakTimeSlotIdx, 3); // 18-23
+    assert.equal(summary.topTracks[0].title, "Track B");
+    assert.equal(summary.topTracks[0].plays, 2);
+    assert.equal(summary.totalPlays, 4);
+    // Artist 1: Track A (60s, 1) + Track C (60s, 1) = 120s, 2 plays -> leads Artist 2 (90s, 2)
+    assert.equal(summary.topArtists[0].artist, "Artist 1");
+    assert.equal(summary.topArtists[0].listenSecs, 120);
+    assert.equal(summary.topArtists[0].plays, 2);
+
+    const seen = markWeeklyRecapSeen(week);
+    assert.equal(buildWeeklyRecapSummary(seen).hasUnseenDot, false);
+
+    // Week rollover resets store and counts first tick as playCount = 1 even if isNewTrack is false
+    const nextMon = new Date(2026, 3, 27, 8, 0, 0);
+    const rolled = ensureCurrentListeningWeek(seen, nextMon);
+    assert.equal(buildWeeklyRecapSummary(rolled).isEmpty, true);
+    const afterRollTick = recordListeningTick(seen, {
+      title: "Track B",
+      artist: "Artist 2",
+      deltaSecs: 10,
+      isNewTrack: false,
+      now: nextMon,
+    });
+    assert.equal(afterRollTick.weekStartIso, "2026-04-27");
+    assert.equal(buildWeeklyRecapSummary(afterRollTick).totalPlays, 1);
+    assert.equal(buildWeeklyRecapSummary(afterRollTick).totalSecs, 10);
+  });
+
+  it("clears legacy seeded v1 storage and sanitizes malformed v2 listening payloads", () => {
+    const storeMap = new Map<string, string>();
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = {
+      localStorage: {
+        getItem: (k: string) => storeMap.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          storeMap.set(k, v);
+        },
+        removeItem: (k: string) => {
+          storeMap.delete(k);
+        },
+      },
+    };
+    try {
+      const now = new Date(2026, 3, 22, 12, 0, 0); // Wed 2026-04-22 (week 2026-04-20)
+      storeMap.set(LEGACY_LISTENING_RECAP_STORAGE_KEY, JSON.stringify({ fake: true }));
+      const loaded = loadListeningWeekStore(now);
+      assert.equal(storeMap.has(LEGACY_LISTENING_RECAP_STORAGE_KEY), false);
+      assert.equal(buildWeeklyRecapSummary(loaded).isEmpty, true);
+
+      // Malformed v2 track entries & negative numbers are sanitized
+      storeMap.set(
+        LISTENING_RECAP_STORAGE_KEY,
+        JSON.stringify({
+          weekStartIso: "2026-04-20",
+          dailySecs: [30, -5, Number.NaN, 0, 0, 0, 0],
+          hourlySecs: null,
+          focusSecs: -12,
+          tracks: {
+            bad: "oops",
+            empty: { title: "  ", playCount: 5, listenSecs: 10 },
+            ok: { key: "Real::Artist", title: "Real", artist: "Artist", playCount: 2, listenSecs: 30 },
+          },
+          lastSeenWeekIso: null,
+        }),
+      );
+      const sanitized = loadListeningWeekStore(now);
+      assert.equal(sanitized.dailySecs[0], 30);
+      assert.equal(sanitized.dailySecs[1], 0);
+      assert.equal(sanitized.hourlySecs.length, 24);
+      assert.equal(sanitized.focusSecs, 0);
+      assert.equal(Object.keys(sanitized.tracks).length, 1);
+      assert.equal(sanitized.tracks["Real::Artist"].playCount, 2);
+
+      // Stale previous-week v2 store resets cleanly
+      storeMap.set(
+        LISTENING_RECAP_STORAGE_KEY,
+        JSON.stringify({ ...sanitized, weekStartIso: "2026-04-13" }),
+      );
+      assert.equal(buildWeeklyRecapSummary(loadListeningWeekStore(now)).isEmpty, true);
+
+      // Clear helper wipes storage completely
+      storeMap.set(LISTENING_RECAP_STORAGE_KEY, JSON.stringify(sanitized));
+      const cleared = clearListeningWeekStore(now);
+      assert.equal(storeMap.has(LISTENING_RECAP_STORAGE_KEY), false);
+      assert.equal(buildWeeklyRecapSummary(cleared).isEmpty, true);
+    } finally {
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
+  });
+
+  it("expands capsule window size cleanly only when optional fun attachments are active", () => {
+    const base = computeCapsuleWindowSize({
+      effectiveMode: "compact",
+      expandedTab: "music",
+      sourceMenuOpen: false,
+      hasVolumeToast: false,
+      visibilityMode: "always-visible",
+    });
+    const withRecapCompact = computeCapsuleWindowSize({
+      effectiveMode: "compact",
+      expandedTab: "music",
+      sourceMenuOpen: false,
+      hasVolumeToast: false,
+      visibilityMode: "always-visible",
+      weeklyRecapOpen: true,
+    });
+    const withRecapExpandedMusic = computeCapsuleWindowSize({
+      effectiveMode: "expanded",
+      expandedTab: "music",
+      sourceMenuOpen: false,
+      hasVolumeToast: false,
+      visibilityMode: "always-visible",
+      weeklyRecapOpen: true,
+    });
+    const withRecapExpandedMixer = computeCapsuleWindowSize({
+      effectiveMode: "expanded",
+      expandedTab: "mixer",
+      sourceMenuOpen: false,
+      hasVolumeToast: false,
+      visibilityMode: "always-visible",
+      weeklyRecapOpen: true,
+    });
+    const withAll = computeCapsuleWindowSize({
+      effectiveMode: "compact",
+      expandedTab: "music",
+      sourceMenuOpen: false,
+      hasVolumeToast: false,
+      visibilityMode: "always-visible",
+      hasDropShelf: true,
+      hasMiniRpg: true,
+      hasCompactHardwareRings: true,
+      weeklyRecapOpen: true,
+    });
+    assert.deepEqual(base, { width: 388, height: 96 });
+    assert.ok(withRecapCompact.width >= 412);
+    assert.ok(withRecapCompact.height >= 448);
+    assert.ok(withRecapExpandedMusic.height >= 608);
+    assert.ok(withRecapExpandedMixer.height >= 796);
+    assert.ok(withAll.width >= 412);
+    assert.ok(withAll.height >= 448);
+  });
+});
+
+describe("hardwareMetrics & expanded hardware monitor layout", () => {
+  it("keeps EMPTY_SYSTEM_METRICS honest with no fake data", () => {
+    assert.equal(EMPTY_SYSTEM_METRICS.hasData, false);
+    assert.equal(EMPTY_SYSTEM_METRICS.gpuAvailable, false);
+    assert.equal(EMPTY_SYSTEM_METRICS.isSimulated, false);
+    assert.equal(EMPTY_SYSTEM_METRICS.cpuTempC, null);
+    assert.equal(EMPTY_SYSTEM_METRICS.gpuTempC, null);
+  });
+
+  it("sanitizes invalid numbers, clamps bounds, and caps RAM used <= total", () => {
+    const cleaned = sanitizeSystemMetrics({
+      cpuPct: 145.4,
+      gpuPct: Number.NaN,
+      ramPct: -12,
+      ramUsedGb: 40.34,
+      ramTotalGb: 32.04,
+      cpuTempC: 180,
+      gpuTempC: 58.6,
+      gpuAvailable: true,
+    });
+    assert.equal(cleaned.cpuPct, 100);
+    assert.equal(cleaned.gpuPct, 0);
+    assert.equal(cleaned.ramPct, 0);
+    assert.equal(cleaned.ramTotalGb, 32);
+    assert.equal(cleaned.ramUsedGb, 32);
+    assert.equal(cleaned.cpuTempC, null);
+    assert.equal(cleaned.gpuTempC, 59);
+    assert.equal(cleaned.gpuAvailable, true);
+    assert.equal(cleaned.hasData, true);
+    assert.equal(isSameSystemMetrics(cleaned, { ...cleaned }), true);
+    assert.equal(isSameSystemMetrics(cleaned, { ...cleaned, cpuPct: 99 }), false);
+  });
+
+  it("resolves contrast-safe stroke colors for dark and light ink modes", () => {
+    assert.equal(resolveMetricStrokeColor("cpu", 24, "dark", true), "#0284c7");
+    assert.equal(resolveMetricStrokeColor("cpu", 24, "light", true), "#38bdf8");
+    assert.equal(resolveMetricStrokeColor("gpu", 70, "dark", true), "#d97706");
+    assert.equal(resolveMetricStrokeColor("gpu", 70, "light", true), "#fbbf24");
+    assert.equal(resolveMetricStrokeColor("ram", 90, "dark", true), "#e11d48");
+    assert.equal(resolveMetricStrokeColor("ram", 90, "light", true), "#fb7185");
+    assert.notEqual(
+      resolveMetricStrokeColor("gpu", 50, "light", false),
+      resolveMetricStrokeColor("gpu", 50, "light", true),
+    );
+  });
+
+  it("formats subLabels without duplicate percentages and shows N/A for unavailable GPU", () => {
+    assert.equal(formatExpandedSubLabel("cpu", EMPTY_SYSTEM_METRICS), "CPU");
+    assert.equal(formatExpandedSubLabel("gpu", EMPTY_SYSTEM_METRICS), "GPU");
+    assert.equal(formatExpandedSubLabel("ram", EMPTY_SYSTEM_METRICS), "RAM");
+    assert.equal(formatMetricTooltip("cpu", EMPTY_SYSTEM_METRICS), "CPU --");
+
+    const realNoTemp = sanitizeSystemMetrics({
+      cpuPct: 31,
+      gpuPct: 0,
+      ramPct: 50,
+      ramUsedGb: 16.0,
+      ramTotalGb: 32.0,
+      cpuTempC: null,
+      gpuTempC: null,
+      gpuAvailable: false,
+    });
+    assert.equal(formatExpandedSubLabel("cpu", realNoTemp), "CPU");
+    assert.equal(formatExpandedSubLabel("gpu", realNoTemp), "N/A");
+    assert.equal(formatExpandedSubLabel("ram", realNoTemp), "16/32G");
+    assert.equal(formatMetricTooltip("cpu", realNoTemp), "CPU 31%");
+    assert.equal(formatMetricTooltip("gpu", realNoTemp), "GPU N/A");
+    assert.equal(
+      formatMetricTooltip("ram", realNoTemp),
+      "RAM 50% (16.0 / 32.0 GB)",
+    );
+
+    const realWithTemp = sanitizeSystemMetrics({
+      cpuPct: 44,
+      gpuPct: 62,
+      ramPct: 50,
+      ramUsedGb: 16.0,
+      ramTotalGb: 32.0,
+      cpuTempC: 61,
+      gpuTempC: 57,
+      gpuAvailable: true,
+    });
+    assert.equal(formatExpandedSubLabel("cpu", realWithTemp), "61°C");
+    assert.equal(formatExpandedSubLabel("gpu", realWithTemp), "57°C");
+    assert.equal(formatMetricTooltip("cpu", realWithTemp), "CPU 44% · 61°C");
+    assert.equal(formatMetricTooltip("gpu", realWithTemp), "GPU 62% · 57°C");
+  });
+
+  it("accounts for ExpandedCgrStrip height in expanded music window and height estimates", () => {
+    const musicNoHw = computeExpandedCapsuleHeight({
+      expandedTab: "music",
+      sessionCount: 0,
+      hasSleepStatus: false,
+      hudWidget: "clock",
+      hasHardwareMonitor: false,
+    });
+    const musicWithHw = computeExpandedCapsuleHeight({
+      expandedTab: "music",
+      sessionCount: 0,
+      hasSleepStatus: false,
+      hudWidget: "clock",
+      hasHardwareMonitor: true,
+    });
+    assert.equal(musicNoHw, 208);
+    assert.equal(musicWithHw, 284);
+
+    const expandedAlways = computeCapsuleWindowSize({
+      effectiveMode: "expanded",
+      expandedTab: "music",
+      sourceMenuOpen: false,
+      hasVolumeToast: false,
+      visibilityMode: "always-visible",
+      hasCompactHardwareRings: true,
+    });
+    const expandedToast = computeCapsuleWindowSize({
+      effectiveMode: "expanded",
+      expandedTab: "music",
+      sourceMenuOpen: false,
+      hasVolumeToast: true,
+      visibilityMode: "always-visible",
+      hasCompactHardwareRings: true,
+    });
+    const expandedPopover = computeCapsuleWindowSize({
+      effectiveMode: "expanded",
+      expandedTab: "music",
+      sourceMenuOpen: true,
+      hasVolumeToast: false,
+      visibilityMode: "always-visible",
+      hasCompactHardwareRings: true,
+    });
+    const bottomEdgePopover = computeCapsuleWindowSize({
+      effectiveMode: "expanded",
+      expandedTab: "music",
+      sourceMenuOpen: true,
+      hasVolumeToast: false,
+      visibilityMode: "edge-autohide",
+      dockPosition: "bottom-right",
+      hasCompactHardwareRings: true,
+    });
+    const expandedCombined = computeCapsuleWindowSize({
+      effectiveMode: "expanded",
+      expandedTab: "music",
+      sourceMenuOpen: false,
+      hasVolumeToast: false,
+      visibilityMode: "always-visible",
+      hasCompactHardwareRings: true,
+      hasDropShelf: true,
+      hasMiniRpg: true,
+    });
+
+    assert.ok(expandedAlways.height >= 336);
+    assert.ok(expandedToast.height >= 366);
+    assert.ok(expandedPopover.height >= 540);
+    assert.ok(bottomEdgePopover.height >= 540);
+    assert.ok(expandedCombined.height >= 336 + 54 + 204);
+    assert.ok(expandedCombined.width >= 412);
+  });
+
+  it("supports decoupled dropShelf classification, dedupe, bounds, and dock cross-alignment", () => {
+    // Empty/corrupt storage always yields empty array (no fake samples or clipboard hijack)
+    assert.deepEqual(parseStoredShelfItems(null), []);
+    assert.deepEqual(parseStoredShelfItems("{bad json"), []);
+    assert.deepEqual(parseStoredShelfItems(JSON.stringify([{ id: "x" }])), []);
+
+    // Path & URL validation
+    assert.equal(isWindowsAbsolutePath("C:\\Users\\Demo\\report.pdf"), true);
+    assert.equal(isWindowsAbsolutePath("D:/Media/cover.png"), true);
+    assert.equal(isWindowsAbsolutePath("\\\\nas\\share\\doc.txt"), true);
+    assert.equal(isWindowsAbsolutePath("relative/path.txt"), false);
+    assert.equal(isHttpUrl("https://github.com/nosaechou-bot/Capsule-P"), true);
+    assert.equal(isHttpUrl("javascript:alert(1)"), false);
+
+    // Kind inference & label summarization
+    assert.equal(inferShelfItemKind("C:\\pics\\wall.webp", { isFile: true }), "image");
+    assert.equal(inferShelfItemKind("C:\\src\\main.rs", { isFile: true }), "code");
+    assert.equal(inferShelfItemKind("C:\\docs\\notes.pdf", { isFile: true }), "file");
+    assert.equal(inferShelfItemKind("https://example.com/a/b"), "link");
+    assert.equal(inferShelfItemKind("hello world"), "text");
+    assert.equal(summarizeShelfLabel("C:\\Users\\User\\Desktop\\report.pdf", "file"), "report.pdf");
+    assert.equal(summarizeShelfLabel("https://www.github.com/abc", "link"), "github.com/abc");
+
+    // Dedupe-to-front, max bound, remove, and openability
+    const f1 = createShelfItemFromPath("C:\\a\\one.txt", 1);
+    const f2 = createShelfItemFromPath("C:\\a\\two.png", 2);
+    const u1 = createShelfItemFromTextOrUrl("https://example.com", 3);
+    const t1 = createShelfItemFromTextOrUrl("just a note", 4);
+    assert.ok(f1 && f2 && u1 && t1);
+    assert.equal(canOpenShelfItem(f1), true);
+    assert.equal(canOpenShelfItem(u1), true);
+    assert.equal(canOpenShelfItem(t1), false);
+
+    let shelf = addShelfItems([], [f1, f2, u1, t1]);
+    assert.equal(shelf.length, 4);
+    shelf = addShelfItems(shelf, [f1]);
+    assert.equal(shelf[0].value, f1.value);
+    assert.equal(shelf.length, 4);
+
+    const extra = [
+      createShelfItemFromTextOrUrl("note 2", 5),
+      createShelfItemFromTextOrUrl("note 3", 6),
+    ].filter((x): x is NonNullable<typeof x> => Boolean(x));
+    shelf = addShelfItems(shelf, extra, MAX_SHELF_ITEMS);
+    assert.equal(shelf.length, MAX_SHELF_ITEMS);
+    assert.equal(removeShelfItem(shelf, f1.id).some((x) => x.id === f1.id), false);
+
+    // Dock stack cross alignment matches screen edge
+    assert.equal(dockStackCrossAlign("top-left"), "items-start");
+    assert.equal(dockStackCrossAlign("bottom-left"), "items-start");
+    assert.equal(dockStackCrossAlign("top-center"), "items-center");
+    assert.equal(dockStackCrossAlign("top-right"), "items-end");
+    assert.equal(dockStackCrossAlign("bottom-right"), "items-end");
+
+    // Window size provides full 412px width and enough height for compact + dropShelf + toast
+    const compactShelfToast = computeCapsuleWindowSize({
+      effectiveMode: "compact",
+      expandedTab: "music",
+      sourceMenuOpen: false,
+      hasVolumeToast: true,
+      visibilityMode: "always-visible",
+      hasDropShelf: true,
+    });
+    assert.equal(compactShelfToast.width, 412);
+    assert.ok(compactShelfToast.height >= 176);
+
+    // Dragging a link with both OLE URL and anchor/title text creates ONLY 1 item
+    const singleLinkDrop = extractShelfItemsFromNativePayload(
+      {
+        paths: [],
+        url: "https://example.com/watch?v=123",
+        text: "Example Video Title",
+      },
+      100,
+    );
+    assert.equal(singleLinkDrop.length, 1);
+    assert.equal(singleLinkDrop[0].kind, "link");
+    assert.equal(singleLinkDrop[0].value, "https://example.com/watch?v=123");
+
+    // Trailing slash URL dedupes cleanly
+    const dupUrlDrop = extractShelfItemsFromNativePayload(
+      { paths: [], url: "https://example.com/", text: "https://example.com" },
+      200,
+    );
+    const deduped = addShelfItems(
+      [createShelfItemFromTextOrUrl("https://example.com", 10)!],
+      dupUrlDrop,
+    );
+    assert.equal(deduped.length, 1);
+
+    // Plain text drop without url falls back to text
+    const plainTextDrop = extractShelfItemsFromNativePayload(
+      { paths: [], url: null, text: "hello snippet" },
+      300,
+    );
+    assert.equal(plainTextDrop.length, 1);
+    assert.equal(plainTextDrop[0].kind, "text");
+  });
+});
+
+describe("Zero-allocation EQ scales & compact spectrum wave sharing", () => {
+  it("computeEqBarScalesInto matches computeEqBarScales exactly and handles silent/empty bars", () => {
+    const sampleBars = [
+      0.9, 0.72, 0.55, 0.4, 0.85, 0.3, 0.2, 0.15,
+      0.6, 0.45, 0.35, 0.25, 0.18, 0.12, 0.08, 0.04,
+    ];
+    const pooled = new Float32Array(4);
+    const out = new Float32Array(4);
+    const ret = computeEqBarScalesInto(sampleBars, 4, pooled, out);
+    assert.equal(ret, out);
+
+    const expected = computeEqBarScales(sampleBars, 4);
+    assert.equal(expected.length, 4);
+    for (let i = 0; i < 4; i++) {
+      assert.ok(Math.abs(out[i] - expected[i]) < 1e-6);
+    }
+
+    // Silent input falls back to 0.08 baseline
+    computeEqBarScalesInto(new Array<number>(16).fill(0), 4, pooled, out);
+    for (let i = 0; i < 4; i++) {
+      assert.ok(Math.abs(out[i] - 0.08) < 1e-6);
+    }
+
+    // Empty input falls back to 0.08 baseline
+    computeEqBarScalesInto([], 4, pooled, out);
+    for (let i = 0; i < 4; i++) {
+      assert.ok(Math.abs(out[i] - 0.08) < 1e-6);
+    }
+  });
+
+  it("decodeCompactSpectrumFrame shares a zero wave array on bars-only frames and decodes wave when flag bit 0 is set", () => {
+    const barsOnlyBytes = new Uint8Array(18);
+    barsOnlyBytes[0] = 0; // flags: no wave
+    barsOnlyBytes[1] = 128; // bass
+    for (let i = 0; i < 16; i++) barsOnlyBytes[2 + i] = i * 16;
+    const b64BarsOnly = Buffer.from(barsOnlyBytes).toString("base64");
+
+    const f1 = decodeCompactSpectrumFrame(b64BarsOnly);
+    const f2 = decodeCompactSpectrumFrame(b64BarsOnly);
+    assert.ok(f1 && f2);
+    assert.equal(f1.wave.length, 48);
+    assert.equal(f1.wave, f2.wave);
+    assert.ok(f1.wave.every((v) => v === 0));
+
+    // With waveform flag bit 0 set
+    const fullBytes = new Uint8Array(66);
+    fullBytes[0] = 1;
+    fullBytes[1] = 255;
+    fullBytes[18] = 255; // +1.0
+    fullBytes[19] = 0; // -1.0
+    const fWave = decodeCompactSpectrumFrame(Buffer.from(fullBytes).toString("base64"));
+    assert.ok(fWave);
+    assert.notEqual(fWave.wave, f1.wave);
+    assert.ok(Math.abs(fWave.wave[0] - 1) < 0.02);
+    assert.ok(Math.abs(fWave.wave[1] + 1) < 0.02);
+  });
+
+  it("decodeCompactSpectrumFrameInto reuses target buffers in-place and matches decodeCompactSpectrumFrame", () => {
+    const out = {
+      bars: new Array<number>(16).fill(0),
+      bassEnergy: 0,
+      wave: new Array<number>(48).fill(0),
+    };
+    const origBarsRef = out.bars;
+    const waveScratch = new Array<number>(48).fill(0);
+
+    // Invalid / too-short payloads return false cleanly without mutating out
+    assert.equal(decodeCompactSpectrumFrameInto("", out, waveScratch), false);
+    assert.equal(decodeCompactSpectrumFrameInto("AAAA", out, waveScratch), false);
+
+    // Bars-only payload matches decodeCompactSpectrumFrame and reuses bars array
+    const barsOnlyBytes = new Uint8Array(18);
+    barsOnlyBytes[0] = 0;
+    barsOnlyBytes[1] = 204; // 0.8
+    for (let i = 0; i < 16; i++) barsOnlyBytes[2 + i] = i * 17;
+    const b64Bars = Buffer.from(barsOnlyBytes).toString("base64");
+
+    assert.equal(decodeCompactSpectrumFrameInto(b64Bars, out, waveScratch), true);
+    assert.equal(out.bars, origBarsRef);
+    const expectedBars = decodeCompactSpectrumFrame(b64Bars)!;
+    assert.deepEqual(out.bars, expectedBars.bars);
+    assert.equal(out.bassEnergy, expectedBars.bassEnergy);
+    assert.equal(out.wave, expectedBars.wave);
+
+    // Full 66-byte payload populates waveScratch in place
+    const fullBytes = new Uint8Array(66);
+    fullBytes[0] = 1;
+    fullBytes[1] = 102;
+    for (let i = 0; i < 16; i++) fullBytes[2 + i] = 255 - i * 10;
+    for (let i = 0; i < 48; i++) fullBytes[18 + i] = (i * 5) % 256;
+    const b64Full = Buffer.from(fullBytes).toString("base64");
+
+    assert.equal(decodeCompactSpectrumFrameInto(b64Full, out, waveScratch), true);
+    assert.equal(out.bars, origBarsRef);
+    assert.equal(out.wave, waveScratch);
+    const expectedFull = decodeCompactSpectrumFrame(b64Full)!;
+    assert.deepEqual(out.bars, expectedFull.bars);
+    assert.equal(out.bassEnergy, expectedFull.bassEnergy);
+    assert.deepEqual(out.wave, expectedFull.wave);
+  });
+});
